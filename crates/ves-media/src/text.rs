@@ -20,7 +20,7 @@
 //! (system font DB is lazily initialised once) and measures layout,
 //! but writes no files. [`ensure_text_png`] performs the actual
 //! render at export/preview start. Cache files live under
-//! `temp_dir()/video-edit-studio-text/`, keyed by a hash of every
+//! `temp_dir()/kirihari-text/`, keyed by a hash of every
 //! style parameter, the resolved face identity, canvas and (for
 //! sequences) fps/frame count; writes publish by rename from a
 //! unique temp file/directory, so concurrent renders never see a
@@ -75,7 +75,7 @@ pub struct TextRender {
 
 /// Cache directory for rendered telop PNGs.
 pub fn text_cache_dir() -> PathBuf {
-    std::env::temp_dir().join("video-edit-studio-text")
+    std::env::temp_dir().join("kirihari-text")
 }
 
 /// FNV-1a 64-bit hash (deterministic across runs and platforms, no

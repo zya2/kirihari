@@ -9,6 +9,10 @@
 Thumbs.db
 
 # Project files and generated media
+*.kirihari
+*.kirihari.autosave
+*.kirihari.tmp
+# 旧称時代のプロジェクト（互換のため残す）
 *.vesproj
 *.vesproj.autosave
 *.vesproj.tmp

@@ -80,31 +80,81 @@ impl Default for WhisperModel {
     }
 }
 
-/// Default per-user app data folder for downloads:
-/// `%APPDATA%\video-edit-studio` on Windows,
-/// `$XDG_DATA_HOME/video-edit-studio` (or `~/.local/share/...`) on
-/// Linux. Callers may pass any directory to the functions below;
-/// this is just the conventional default.
-pub fn default_app_data_dir() -> PathBuf {
+/// App data folder name (v0.7.0 rename to Kirihari).
+pub const APP_DATA_DIR_NAME: &str = "kirihari";
+/// App data folder name before the rename. Only used to migrate
+/// existing settings/models on first run; never written to.
+pub const LEGACY_APP_DATA_DIR_NAME: &str = "video-edit-studio";
+
+/// Parent folder that holds the app data folder:
+/// `%APPDATA%` on Windows, `$XDG_DATA_HOME` (or `~/.local/share`)
+/// on Linux, the temp dir as a last resort.
+fn app_data_parent() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("video-edit-studio");
+            return PathBuf::from(appdata);
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(xdg).join("video-edit-studio");
+            return PathBuf::from(xdg);
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("video-edit-studio");
+            return PathBuf::from(home).join(".local").join("share");
         }
     }
-    std::env::temp_dir().join("video-edit-studio")
+    std::env::temp_dir()
+}
+
+/// Migrates the pre-rename app data folder (`video-edit-studio`) to
+/// the new one (`kirihari`) when the legacy folder exists and the
+/// new one does not yet. Settings, my-styles, effect presets,
+/// recent projects and downloaded whisper models all live in this
+/// one folder, so a single rename carries everything over. Falls
+/// back to a recursive copy when rename fails (e.g. across
+/// filesystems); the legacy folder is left in place in that case.
+/// Returns true when a migration happened. Pure path logic, kept
+/// separate from [`default_app_data_dir`] for unit tests.
+pub fn migrate_legacy_app_data(new_dir: &Path, legacy_dir: &Path) -> bool {
+    if !legacy_dir.is_dir() || new_dir.exists() {
+        return false;
+    }
+    if std::fs::rename(legacy_dir, new_dir).is_ok() {
+        return true;
+    }
+    copy_dir_recursive(legacy_dir, new_dir).is_ok()
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Default per-user app data folder:
+/// `%APPDATA%\kirihari` on Windows, `$XDG_DATA_HOME/kirihari`
+/// (or `~/.local/share/kirihari`) on Linux. On first use, a legacy
+/// `video-edit-studio` folder (pre-rename) is migrated over — see
+/// [`migrate_legacy_app_data`]. Callers may pass any directory to
+/// the functions below; this is just the conventional default.
+pub fn default_app_data_dir() -> PathBuf {
+    let parent = app_data_parent();
+    let new_dir = parent.join(APP_DATA_DIR_NAME);
+    static MIGRATION: std::sync::Once = std::sync::Once::new();
+    MIGRATION.call_once(|| {
+        migrate_legacy_app_data(&new_dir, &parent.join(LEGACY_APP_DATA_DIR_NAME));
+    });
+    new_dir
 }
 
 /// Directory holding the whisper binary, DLLs and models:
@@ -662,5 +712,36 @@ mod tests {
         let status = whisper_status(Path::new("/nonexistent-ves-test"));
         assert!(status.cli_path.is_none());
         assert!(!status.is_ready(WhisperModel::Small));
+    }
+
+    #[test]
+    fn legacy_app_data_migration() {
+        let base = std::env::temp_dir().join(format!(
+            "kirihari-migrate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join(LEGACY_APP_DATA_DIR_NAME);
+        let new_dir = base.join(APP_DATA_DIR_NAME);
+        // Nothing to migrate yet.
+        assert!(!migrate_legacy_app_data(&new_dir, &legacy));
+        assert!(!new_dir.exists());
+        // Legacy folder with settings + a downloaded model.
+        std::fs::create_dir_all(legacy.join("whisper/models")).unwrap();
+        std::fs::write(legacy.join("settings.json"), "{}").unwrap();
+        std::fs::write(legacy.join("whisper/models/ggml-small.bin"), b"x").unwrap();
+        assert!(migrate_legacy_app_data(&new_dir, &legacy));
+        assert!(new_dir.join("settings.json").is_file());
+        assert!(new_dir.join("whisper/models/ggml-small.bin").is_file());
+        assert!(!legacy.exists(), "rename moves the folder");
+        // Second run: new folder exists, legacy recreated -> untouched.
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("settings.json"), "old").unwrap();
+        assert!(!migrate_legacy_app_data(&new_dir, &legacy));
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+            "{}"
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 }

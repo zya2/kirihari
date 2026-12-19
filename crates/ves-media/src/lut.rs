@@ -23,7 +23,7 @@ pub fn builtin_luts() -> Vec<(&'static str, &'static str)> {
 /// Cache directory for generated bundled LUTs (kept separate from
 /// the telop PNG cache).
 fn lut_cache_dir() -> PathBuf {
-    std::env::temp_dir().join("video-edit-studio-lut")
+    std::env::temp_dir().join("kirihari-lut")
 }
 
 /// Resolves an `Effects::lut` value to a `.cube` file path.

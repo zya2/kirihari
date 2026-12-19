@@ -1,7 +1,8 @@
 //! Project data model.
 //!
 //! The model is deliberately plain data (serde-serialisable) so that the
-//! project file (`.vesproj`, JSON) is just a dump of [`Project`]. Editing
+//! project file (`.kirihari`, JSON; legacy `.vesproj` also readable)
+//! is just a dump of [`Project`]. Editing
 //! operations live in [`crate::editor`]; this module only defines the
 //! shapes and small derived helpers.
 //!
@@ -1608,7 +1609,8 @@ impl Marker {
     }
 }
 
-/// The whole project. Serialised as-is to `.vesproj` JSON.
+/// The whole project. Serialised as-is to `.kirihari` JSON
+/// (legacy `.vesproj` files load identically).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,

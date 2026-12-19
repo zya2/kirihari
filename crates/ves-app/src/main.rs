@@ -1,4 +1,4 @@
-//! video-edit-studio GUI (DaVinci-style pages + Phase 2/3 editing).
+//! Kirihari（きりはり）GUI (DaVinci-style pages + Phase 2/3 editing).
 //!
 //! Layout: menu bar on top, one of five pages (メディア / エディット /
 //! カラー / オーディオ / デリバー) in the middle, a shared timeline on
@@ -3104,8 +3104,8 @@ impl App {
         let path = if save_as || self.project_path.is_none() {
             let picked = rfd::FileDialog::new()
                 .set_title("プロジェクトを保存")
-                .add_filter("video-edit-studio プロジェクト", &["vesproj"])
-                .set_file_name(format!("{}.vesproj", self.editor.project.name))
+                .add_filter("Kirihari プロジェクト", &["kirihari"])
+                .set_file_name(format!("{}.kirihari", self.editor.project.name))
                 .save_file();
             match picked {
                 Some(p) => p,
@@ -3129,7 +3129,7 @@ impl App {
     fn open_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("プロジェクトを開く")
-            .add_filter("video-edit-studio プロジェクト", &["vesproj"])
+            .add_filter("Kirihari プロジェクト", &["kirihari", "vesproj"])
             .pick_file()
         else {
             return;
@@ -4208,7 +4208,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!(
-                            "video-edit-studio v{}",
+                            "Kirihari v{}",
                             env!("CARGO_PKG_VERSION")
                         ))
                         .color(TEXT_DIM),
@@ -9961,12 +9961,12 @@ fn build_audio_stream(
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("video-edit-studio v{}", env!("CARGO_PKG_VERSION")))
+            .with_title(format!("Kirihari v{}", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1600.0, 900.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "video-edit-studio",
+        "Kirihari",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

@@ -1,11 +1,12 @@
-//! ves-core: the GUI-independent heart of video-edit-studio.
+//! ves-core: the GUI-independent heart of Kirihari（きりはり）.
 //!
 //! - [`model`]: project/track/clip/media data shapes (Phase 2:
 //!   keyframes, text clips, transitions, effects, speed, fades,
 //!   markers).
 //! - [`editor`]: undoable editing commands (split, trim, move, ripple…).
 //! - [`eval`]: pure timeline evaluation shared by preview and export.
-//! - [`io`]: `.vesproj` JSON save/load and autosave recovery.
+//! - [`io`]: `.kirihari` JSON save/load (legacy `.vesproj` readable)
+//!   and autosave recovery.
 
 pub mod editor;
 pub mod eval;

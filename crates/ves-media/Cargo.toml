@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "video-edit-studio media layer: FFmpeg probing, preview frames, export"
+description = "Kirihari（きりはり）media layer: FFmpeg probing, preview frames, export"
 
 [dependencies]
 ves-core = { path = "../ves-core" }

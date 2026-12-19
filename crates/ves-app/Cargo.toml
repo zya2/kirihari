@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "video-edit-studio GUI application (egui/eframe)"
+description = "Kirihari（きりはり）GUI application (egui/eframe)"
 
 [[bin]]
-name = "video-edit-studio"
+name = "kirihari"
 path = "src/main.rs"
 
 [dependencies]

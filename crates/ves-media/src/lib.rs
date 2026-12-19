@@ -1,4 +1,4 @@
-//! ves-media: FFmpeg integration for video-edit-studio.
+//! ves-media: FFmpeg integration for Kirihari（きりはり）.
 //!
 //! Everything runs the external `ffmpeg`/`ffprobe` binaries (found next
 //! to the executable or on PATH). Keeping FFmpeg out-of-process means an
@@ -48,7 +48,7 @@ pub use tools::{
     FfmpegTools, MediaInfo,
 };
 pub use whisper::{
-    default_app_data_dir, download_file, ensure_whisper_cli, ensure_whisper_model,
+    default_app_data_dir, migrate_legacy_app_data, download_file, ensure_whisper_cli, ensure_whisper_model,
     export_timeline_wav16k, extract_whisper_zip, parse_whisper_json, parse_whisper_progress_line,
     transcribe, whisper_cli_args, whisper_cli_path, whisper_dir, whisper_model_path,
     whisper_status, DownloadProgress, TranscribeProgress, WhisperModel, WhisperStatus,

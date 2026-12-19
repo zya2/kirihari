@@ -321,7 +321,7 @@ fn json_round_trip_preserves_project() {
 fn save_load_and_autosave_recovery() {
     let dir = std::env::temp_dir().join("ves-core-test-autosave");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("proj.vesproj");
+    let path = dir.join("proj.kirihari");
     let (mut editor, v1, media) = editor_with_video();
     add(&mut editor, v1, media, 0.0, 3.0);
     save_project(&editor.project, &path).unwrap();

@@ -1,8 +1,10 @@
 //! Project file I/O and autosave bookkeeping.
 //!
-//! The project file is plain JSON (`.vesproj`). Autosave writes to a
-//! sibling file `<project>.vesproj.autosave`; on open, a newer autosave
-//! file means the previous session ended without a clean save and the
+//! The project file is plain JSON (`.kirihari`; files saved under the
+//! former name video-edit-studio used `.vesproj` and still load —
+//! the format is identical). Autosave writes to a sibling file
+//! `<project>.kirihari.autosave`; on open, a newer autosave file
+//! means the previous session ended without a clean save and the
 //! autosave should be offered as recovery.
 
 use crate::model::Project;
@@ -11,6 +13,23 @@ use std::time::{Duration, SystemTime};
 
 /// Default autosave interval.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Project file extension for new saves (v0.7.0 rename to Kirihari).
+pub const PROJECT_EXTENSION: &str = "kirihari";
+/// Project file extension used before the rename. Kept readable for
+/// compatibility; new saves never produce it.
+pub const LEGACY_PROJECT_EXTENSION: &str = "vesproj";
+
+/// True when `path` looks like a Kirihari project file, including
+/// legacy `.vesproj` files from the video-edit-studio era.
+pub fn is_project_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case(PROJECT_EXTENSION)
+                || e.eq_ignore_ascii_case(LEGACY_PROJECT_EXTENSION)
+        })
+}
 
 #[derive(Debug)]
 pub enum IoError {
@@ -54,7 +73,7 @@ pub fn project_from_json(text: &str) -> Result<Project, IoError> {
 /// cannot truncate the previous good project file.
 pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
     let text = project_to_json(project)?;
-    let tmp = path.with_extension("vesproj.tmp");
+    let tmp = path.with_extension("kirihari.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -66,7 +85,8 @@ pub fn load_project(path: &Path) -> Result<Project, IoError> {
 }
 
 /// The autosave sibling path for a project file:
-/// `foo.vesproj` → `foo.vesproj.autosave`.
+/// `foo.kirihari` → `foo.kirihari.autosave` (legacy `foo.vesproj`
+/// likewise → `foo.vesproj.autosave`).
 pub fn autosave_path(project_path: &Path) -> PathBuf {
     let mut name = project_path.as_os_str().to_owned();
     name.push(".autosave");
@@ -98,4 +118,47 @@ pub fn find_recovery(project_path: &Path) -> Option<PathBuf> {
 /// `interval` has passed since the last save/autosave.
 pub fn should_autosave(dirty: bool, since_last_save: Duration, interval: Duration) -> bool {
     dirty && since_last_save >= interval
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Project;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kirihari-io-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_vesproj_still_loads_and_new_extension_roundtrips() {
+        let dir = temp_dir("ext");
+        let project = Project::new("改名テスト", 1920, 1080, 30.0);
+        // A project file as saved before the rename (.vesproj).
+        let legacy = dir.join("old.vesproj");
+        save_project(&project, &legacy).unwrap();
+        assert_eq!(load_project(&legacy).unwrap(), project);
+        assert!(is_project_path(&legacy));
+        // New saves use .kirihari and load identically.
+        let new = dir.join(format!("new.{PROJECT_EXTENSION}"));
+        save_project(&project, &new).unwrap();
+        assert_eq!(load_project(&new).unwrap(), project);
+        assert!(is_project_path(&new));
+        assert!(!is_project_path(&dir.join("movie.mp4")));
+        // Autosave sibling naming follows the file's own extension.
+        assert_eq!(
+            autosave_path(&legacy),
+            dir.join("old.vesproj.autosave")
+        );
+        assert_eq!(
+            autosave_path(&new),
+            dir.join("new.kirihari.autosave")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
