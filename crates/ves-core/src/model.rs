@@ -1609,6 +1609,168 @@ impl Marker {
     }
 }
 
+/// One analysed position of a motion track.
+///
+/// `t` is a *timeline* time in seconds. `x` / `y` are the tracked
+/// point (one-point tracking) or the midpoint of the two tracked
+/// points (two-point tracking), in project-resolution pixels from
+/// the canvas centre — the same coordinate system as
+/// [`Transform::x`] / [`Transform::y`], so a sample can be written
+/// straight into a clip's `pos_x` / `pos_y` keyframes.
+///
+/// `scale` and `rotation_deg` are *relative to the analysis start*
+/// (`1.0` / `0.0` at [`MotionTrack::start_time`]); they are only
+/// meaningful for two-point tracks and stay `1.0` / `0.0` for
+/// one-point tracks. `rotation_deg` is clockwise (screen
+/// coordinates, y down) and is unwrapped across frames, so a
+/// subject that keeps turning can accumulate past ±180°.
+/// `confidence` is the template-match score, 0.0..=1.0; low values
+/// mean the position that frame is a velocity prediction rather
+/// than a real match (occlusion, motion blur, …).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackingSample {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub rotation_deg: f64,
+    pub confidence: f64,
+}
+
+impl Default for TrackingSample {
+    fn default() -> Self {
+        TrackingSample {
+            t: 0.0,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            confidence: 0.0,
+        }
+    }
+}
+
+/// A motion track: one or two points followed through a source
+/// clip's picture, analysed by ves-media and stored here so the
+/// result survives save/load and can be re-applied to other clips.
+///
+/// `points` holds the tracked point(s) at `start_time`, in
+/// canvas-centre-origin project pixels (the coordinates the user
+/// clicked). `template_size` is the side of the square template
+/// patch and `search_range` the per-frame search radius, both in
+/// canvas (project) pixels. `samples` is sorted by `t` and covers
+/// the analysed span of the source clip; the sample at (or nearest)
+/// `start_time` has `scale == 1.0` and `rotation_deg == 0.0`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionTrack {
+    /// Allocated from [`Project::alloc_id`] like every other id.
+    pub id: u64,
+    /// The clip whose picture was analysed.
+    pub source_clip_id: ClipId,
+    /// One point (position only) or two points (position + scale +
+    /// rotation), canvas-centre-origin project pixels at
+    /// `start_time`.
+    pub points: Vec<[f64; 2]>,
+    /// Template patch side length, canvas pixels.
+    pub template_size: f64,
+    /// Per-frame search radius around the predicted position,
+    /// canvas pixels.
+    pub search_range: f64,
+    /// Timeline time the analysis started from (the points above
+    /// were picked at this time; scale/rotation are relative to
+    /// it).
+    pub start_time: f64,
+    /// Analysed samples, sorted by `t` (timeline seconds).
+    #[serde(default)]
+    pub samples: Vec<TrackingSample>,
+}
+
+impl MotionTrack {
+    /// True for a two-point track (scale/rotation are meaningful).
+    pub fn is_two_point(&self) -> bool {
+        self.points.len() >= 2
+    }
+
+    /// `(first, last)` sample times, or `None` when there are no
+    /// samples yet.
+    pub fn time_range(&self) -> Option<(f64, f64)> {
+        match (self.samples.first(), self.samples.last()) {
+            (Some(first), Some(last)) => Some((first.t, last.t)),
+            _ => None,
+        }
+    }
+
+    /// The track interpolated at timeline time `t` (linear between
+    /// samples, clamped to the ends). `None` when there are no
+    /// samples. For drawing the path / previewing where an applied
+    /// clip would sit; keyframe application uses the raw samples.
+    pub fn sample_at(&self, t: f64) -> Option<TrackingSample> {
+        let first = self.samples.first()?;
+        if t <= first.t {
+            return Some(*first);
+        }
+        let last = self.samples.last().unwrap();
+        if t >= last.t {
+            return Some(*last);
+        }
+        let index = self.samples.partition_point(|s| s.t <= t) - 1;
+        let a = &self.samples[index];
+        let b = &self.samples[index + 1];
+        let span = b.t - a.t;
+        if span <= EPS {
+            return Some(*b);
+        }
+        let u = ((t - a.t) / span).clamp(0.0, 1.0);
+        Some(TrackingSample {
+            t,
+            x: a.x + (b.x - a.x) * u,
+            y: a.y + (b.y - a.y) * u,
+            scale: a.scale + (b.scale - a.scale) * u,
+            rotation_deg: a.rotation_deg + (b.rotation_deg - a.rotation_deg) * u,
+            confidence: a.confidence.min(b.confidence),
+        })
+    }
+}
+
+/// Similarity transform between two point pairs: returns
+/// `(midpoint_of_current, scale_ratio, rotation_deg)` where
+/// `scale_ratio` is `|current[1]-current[0]| / |initial[1]-initial[0]|`
+/// and `rotation_deg` is the clockwise (y-down screen coordinates)
+/// angle from the initial pair's direction to the current pair's,
+/// normalised to (-180, 180].
+///
+/// A degenerate initial pair (both points identical) yields
+/// `scale_ratio == 1.0` and `rotation_deg == 0.0` rather than NaN;
+/// a degenerate current pair yields `scale_ratio == 0.0`.
+pub fn two_point_transform(initial: [[f64; 2]; 2], current: [[f64; 2]; 2]) -> ([f64; 2], f64, f64) {
+    let midpoint = [
+        (current[0][0] + current[1][0]) / 2.0,
+        (current[0][1] + current[1][1]) / 2.0,
+    ];
+    let iv = [initial[1][0] - initial[0][0], initial[1][1] - initial[0][1]];
+    let cv = [current[1][0] - current[0][0], current[1][1] - current[0][1]];
+    let ilen = iv[0].hypot(iv[1]);
+    let clen = cv[0].hypot(cv[1]);
+    if ilen <= EPS {
+        return (midpoint, 1.0, 0.0);
+    }
+    let scale = clen / ilen;
+    if clen <= EPS {
+        return (midpoint, scale, 0.0);
+    }
+    // atan2 in y-down coordinates increases clockwise on screen,
+    // matching Transform::rotation_deg.
+    let mut deg = (cv[1].atan2(cv[0]) - iv[1].atan2(iv[0])).to_degrees();
+    while deg <= -180.0 {
+        deg += 360.0;
+    }
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    (midpoint, scale, deg)
+}
+
 /// The whole project. Serialised as-is to `.kirihari` JSON
 /// (legacy `.vesproj` files load identically).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1625,6 +1787,11 @@ pub struct Project {
     /// Timeline markers, sorted by `t`.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Motion tracks analysed from source clips (see
+    /// [`MotionTrack`]). Empty in project files written before
+    /// motion tracking existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion_tracks: Vec<MotionTrack>,
     /// Use generated proxies for preview/scrub when available
     /// (export always uses the originals). Defaults to `true`,
     /// including for project files written before Phase 3.
@@ -1648,6 +1815,7 @@ impl Project {
             tracks: Vec::new(),
             transitions: Vec::new(),
             markers: Vec::new(),
+            motion_tracks: Vec::new(),
             use_proxies: true,
             next_id: 1,
         };
@@ -1761,4 +1929,444 @@ impl Project {
     pub fn sort_markers(&mut self) {
         self.markers.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
     }
+
+    pub fn motion_track(&self, id: u64) -> Option<&MotionTrack> {
+        self.motion_tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn motion_track_mut(&mut self, id: u64) -> Option<&mut MotionTrack> {
+        self.motion_tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Motion tracks analysed from `clip_id`, in storage order.
+    pub fn motion_tracks_for_clip(&self, clip_id: ClipId) -> Vec<&MotionTrack> {
+        self.motion_tracks
+            .iter()
+            .filter(|t| t.source_clip_id == clip_id)
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Applying a motion track to a clip
+// ---------------------------------------------------------------------
+
+/// Default position tolerance for keyframe decimation when applying
+/// a motion track: the piecewise-linear keyframe path may deviate
+/// from the analysed samples by at most this many canvas pixels
+/// (measured at sample times).
+pub const TRACKING_DEFAULT_POSITION_TOLERANCE_PX: f64 = 1.0;
+/// Default scale tolerance (relative scale units; 0.002 = 0.2%).
+pub const TRACKING_DEFAULT_SCALE_TOLERANCE: f64 = 0.002;
+/// Default rotation tolerance, degrees.
+pub const TRACKING_DEFAULT_ROTATION_TOLERANCE_DEG: f64 = 0.1;
+/// Hard cap on keyframes written per property by one apply. The
+/// decimation tolerance is relaxed until the cap holds, so the
+/// generated ffmpeg expressions stay bounded no matter how long or
+/// jittery the analysed span is.
+pub const TRACKING_MAX_KEYFRAMES_PER_PROPERTY: usize = 160;
+
+/// Options for [`apply_motion_track_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackingApplyOptions {
+    /// Constant offset added to every applied position, canvas
+    /// pixels (e.g. park the telop 80 px above the tracked point).
+    pub offset: [f64; 2],
+    /// Also write `scale` keyframes (target's static scale × the
+    /// track's relative scale). Only meaningful for two-point
+    /// tracks; for one-point tracks the relative scale is 1.0 and
+    /// this writes a constant.
+    pub apply_scale: bool,
+    /// Also write `rotation` keyframes (target's static rotation +
+    /// the track's relative rotation).
+    pub apply_rotation: bool,
+    /// Position decimation tolerance, canvas pixels.
+    pub position_tolerance_px: f64,
+    /// Scale decimation tolerance, relative scale units.
+    pub scale_tolerance: f64,
+    /// Rotation decimation tolerance, degrees.
+    pub rotation_tolerance_deg: f64,
+    /// Cap on keyframes written per property.
+    pub max_keyframes_per_property: usize,
+}
+
+impl Default for TrackingApplyOptions {
+    fn default() -> Self {
+        TrackingApplyOptions {
+            offset: [0.0, 0.0],
+            apply_scale: false,
+            apply_rotation: false,
+            position_tolerance_px: TRACKING_DEFAULT_POSITION_TOLERANCE_PX,
+            scale_tolerance: TRACKING_DEFAULT_SCALE_TOLERANCE,
+            rotation_tolerance_deg: TRACKING_DEFAULT_ROTATION_TOLERANCE_DEG,
+            max_keyframes_per_property: TRACKING_MAX_KEYFRAMES_PER_PROPERTY,
+        }
+    }
+}
+
+/// What [`apply_motion_track`] did, for UI reporting (in particular
+/// how many pre-existing keyframes were replaced, so the user is
+/// never surprised by lost hand animation).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrackingApplyReport {
+    /// Samples that fell inside the target clip and were applied.
+    pub samples_in_range: usize,
+    /// Samples outside the target clip's span (ignored).
+    pub samples_out_of_range: usize,
+    /// Clip-relative span `[first, last]` whose existing keyframes
+    /// were replaced. `None` when nothing was applied.
+    pub replaced_range: Option<(f64, f64)>,
+    /// Keyframes written: `pos_x` and `pos_y` always share the same
+    /// times (joint decimation), so `pos_keyframes` counts each of
+    /// the two lists.
+    pub pos_keyframes: usize,
+    pub scale_keyframes: usize,
+    pub rotation_keyframes: usize,
+    /// Pre-existing keyframes removed inside `replaced_range`, per
+    /// property (`replaced_pos` counts pos_x + pos_y together).
+    pub replaced_pos: usize,
+    pub replaced_scale: usize,
+    pub replaced_rotation: usize,
+    /// Measured worst deviation of the written keyframe path from
+    /// the analysed samples (at sample times, after decimation and
+    /// the per-property cap). Position is canvas pixels; scale is
+    /// relative units; rotation is degrees. Zero when the property
+    /// was not applied.
+    pub max_position_error_px: f64,
+    pub max_scale_error: f64,
+    pub max_rotation_error_deg: f64,
+}
+
+impl TrackingApplyReport {
+    /// Total keyframes written across all properties.
+    pub fn keyframes_written(&self) -> usize {
+        self.pos_keyframes * 2 + self.scale_keyframes + self.rotation_keyframes
+    }
+
+    /// Total pre-existing keyframes replaced across all properties.
+    pub fn keyframes_replaced(&self) -> usize {
+        self.replaced_pos + self.replaced_scale + self.replaced_rotation
+    }
+}
+
+/// Ramer–Douglas–Peucker decimation over `(t, values)` where the
+/// error of an interior point is `error(interpolated, actual)`.
+/// Returns the kept indices (always including both ends). The
+/// piecewise-linear path through the kept points deviates from
+/// every input point by at most `tolerance` under `error`, unless
+/// the `max_kept` cap forced the tolerance up (see
+/// [`decimate_capped`]).
+fn rdp_indices<const N: usize>(
+    points: &[(f64, [f64; N])],
+    tolerance: f64,
+    error: &dyn Fn(&[f64; N], &[f64; N]) -> f64,
+) -> Vec<usize> {
+    let n = points.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    // Explicit stack instead of recursion: a 10-minute 60 fps track
+    // is 36k samples and recursion depth would follow the split
+    // tree.
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ta, va) = &points[a];
+        let (tb, vb) = &points[b];
+        let span = tb - ta;
+        let mut worst = tolerance;
+        let mut worst_index = None;
+        for i in (a + 1)..b {
+            let (t, v) = &points[i];
+            let u = if span > EPS {
+                ((t - ta) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut interp = [0.0; N];
+            for k in 0..N {
+                interp[k] = va[k] + (vb[k] - va[k]) * u;
+            }
+            let e = error(&interp, v);
+            if e > worst {
+                worst = e;
+                worst_index = Some(i);
+            }
+        }
+        if let Some(i) = worst_index {
+            keep[i] = true;
+            stack.push((a, i));
+            stack.push((i, b));
+        }
+    }
+    (0..n).filter(|&i| keep[i]).collect()
+}
+
+/// [`rdp_indices`] with a hard cap on the kept count: the tolerance
+/// is multiplied by 1.6 until the cap holds. Termination is
+/// guaranteed because a large enough tolerance keeps only the two
+/// endpoints (and `max_kept` is clamped to at least 2).
+fn decimate_capped<const N: usize>(
+    points: &[(f64, [f64; N])],
+    tolerance: f64,
+    max_kept: usize,
+    error: &dyn Fn(&[f64; N], &[f64; N]) -> f64,
+) -> Vec<usize> {
+    let max_kept = max_kept.max(2);
+    let mut tol = tolerance.max(0.0);
+    loop {
+        let kept = rdp_indices(points, tol, error);
+        if kept.len() <= max_kept || points.len() <= 2 {
+            return kept;
+        }
+        tol = if tol > 0.0 { tol * 1.6 } else { 1e-9 };
+        if !tol.is_finite() {
+            return vec![0, points.len() - 1];
+        }
+    }
+}
+
+/// Replaces the keyframes of `prop` inside `[range.0, range.1]`
+/// (inclusive, within [`EPS`]) with `new` (already sorted), keeping
+/// everything outside the range. Returns how many existing
+/// keyframes were removed.
+fn replace_keyframes_in_range(
+    clip: &mut Clip,
+    prop: KeyframeProp,
+    range: (f64, f64),
+    new: Vec<Keyframe>,
+) -> usize {
+    let list = clip.keyframes.get_mut(prop);
+    let before = list.len();
+    list.retain(|k| k.t < range.0 - EPS || k.t > range.1 + EPS);
+    let removed = before - list.len();
+    list.extend(new);
+    list.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    removed
+}
+
+/// Writes a motion track onto `clip` as `pos_x` / `pos_y` (and
+/// optionally `scale` / `rotation`) keyframes. See
+/// [`apply_motion_track_with_options`] for the full semantics; this
+/// is the common case with default tolerances.
+pub fn apply_motion_track(
+    clip: &mut Clip,
+    track: &MotionTrack,
+    offset: [f64; 2],
+    apply_scale: bool,
+    apply_rotation: bool,
+) -> TrackingApplyReport {
+    apply_motion_track_with_options(
+        clip,
+        track,
+        &TrackingApplyOptions {
+            offset,
+            apply_scale,
+            apply_rotation,
+            ..TrackingApplyOptions::default()
+        },
+    )
+}
+
+/// Full form of [`apply_motion_track`].
+///
+/// Semantics:
+/// - Samples are converted to clip-relative times
+///   (`sample.t - clip.timeline_start`); samples outside
+///   `[0, clip.duration]` are ignored (counted in the report).
+/// - Position keyframes are `sample.x/y + options.offset` (canvas
+///   pixels). Scale keyframes are the clip's *static*
+///   `transform.scale` × the sample's relative scale; rotation
+///   keyframes are the static `transform.rotation_deg` + the
+///   sample's relative rotation. The static transform itself is
+///   not modified.
+/// - Existing keyframes of each applied property inside the
+///   applied sample span are replaced; keyframes outside the span
+///   (and of non-applied properties) are kept untouched. The
+///   report counts the replaced keyframes per property.
+/// - Samples are decimated (Ramer–Douglas–Peucker) so the written
+///   piecewise-linear path stays within the configured tolerances
+///   of the analysed samples, capped at
+///   `max_keyframes_per_property` keyframes per property (the
+///   tolerance is relaxed if the cap requires it; the report's
+///   `max_*_error_*` fields carry the measured worst deviation).
+///   Position X/Y are decimated jointly, so both lists share
+///   keyframe times.
+/// - Written keyframes use [`Interp::Linear`].
+///
+/// A track with no samples inside the clip changes nothing and
+/// reports zeroes with `replaced_range == None`.
+pub fn apply_motion_track_with_options(
+    clip: &mut Clip,
+    track: &MotionTrack,
+    options: &TrackingApplyOptions,
+) -> TrackingApplyReport {
+    let mut report = TrackingApplyReport::default();
+
+    // In-range samples in clip-relative time, sorted, de-duplicated
+    // (last sample wins at a duplicated time), non-finite dropped.
+    let mut samples: Vec<TrackingSample> = Vec::new();
+    for s in &track.samples {
+        if !s.t.is_finite() || !s.x.is_finite() || !s.y.is_finite() {
+            report.samples_out_of_range += 1;
+            continue;
+        }
+        let rel = s.t - clip.timeline_start;
+        if rel < -EPS || rel > clip.duration + EPS {
+            report.samples_out_of_range += 1;
+            continue;
+        }
+        let mut sample = *s;
+        sample.t = rel.clamp(0.0, clip.duration.max(0.0));
+        samples.push(sample);
+    }
+    samples.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    samples.dedup_by(|later, earlier| {
+        if (later.t - earlier.t).abs() <= EPS {
+            *earlier = *later;
+            true
+        } else {
+            false
+        }
+    });
+    report.samples_in_range = samples.len();
+    if samples.is_empty() {
+        return report;
+    }
+    let range = (samples.first().unwrap().t, samples.last().unwrap().t);
+    report.replaced_range = Some(range);
+
+    // Position (joint X/Y decimation).
+    let pos_points: Vec<(f64, [f64; 2])> = samples
+        .iter()
+        .map(|s| (s.t, [s.x + options.offset[0], s.y + options.offset[1]]))
+        .collect();
+    let pos_kept = decimate_capped(
+        &pos_points,
+        options.position_tolerance_px,
+        options.max_keyframes_per_property,
+        &|interp, actual| (interp[0] - actual[0]).hypot(interp[1] - actual[1]),
+    );
+    let pos_x: Vec<Keyframe> = pos_kept
+        .iter()
+        .map(|&i| Keyframe {
+            t: pos_points[i].0,
+            v: pos_points[i].1[0],
+            interp: Interp::Linear,
+        })
+        .collect();
+    let pos_y: Vec<Keyframe> = pos_kept
+        .iter()
+        .map(|&i| Keyframe {
+            t: pos_points[i].0,
+            v: pos_points[i].1[1],
+            interp: Interp::Linear,
+        })
+        .collect();
+    report.max_position_error_px = samples
+        .iter()
+        .map(|s| {
+            let ex = eval_keyframes(&pos_x, s.t, 0.0) - (s.x + options.offset[0]);
+            let ey = eval_keyframes(&pos_y, s.t, 0.0) - (s.y + options.offset[1]);
+            ex.hypot(ey)
+        })
+        .fold(0.0, f64::max);
+    report.pos_keyframes = pos_kept.len();
+    report.replaced_pos = replace_keyframes_in_range(clip, KeyframeProp::PosX, range, pos_x)
+        + replace_keyframes_in_range(clip, KeyframeProp::PosY, range, pos_y);
+
+    if options.apply_scale {
+        // Decimate in relative units so the tolerance means the
+        // same thing whatever the clip's static scale is.
+        let base = clip.transform.scale;
+        let points: Vec<(f64, [f64; 1])> = samples
+            .iter()
+            .map(|s| {
+                let rel = if s.scale.is_finite() && s.scale > 0.0 {
+                    s.scale
+                } else {
+                    1.0
+                };
+                (s.t, [rel])
+            })
+            .collect();
+        let kept = decimate_capped(
+            &points,
+            options.scale_tolerance,
+            options.max_keyframes_per_property,
+            &|interp, actual| (interp[0] - actual[0]).abs(),
+        );
+        let rel_kfs: Vec<Keyframe> = kept
+            .iter()
+            .map(|&i| Keyframe {
+                t: points[i].0,
+                v: points[i].1[0],
+                interp: Interp::Linear,
+            })
+            .collect();
+        report.max_scale_error = points
+            .iter()
+            .map(|(t, v)| (eval_keyframes(&rel_kfs, *t, 1.0) - v[0]).abs())
+            .fold(0.0, f64::max);
+        let kfs: Vec<Keyframe> = rel_kfs
+            .iter()
+            .map(|k| Keyframe {
+                v: base * k.v,
+                ..*k
+            })
+            .collect();
+        report.scale_keyframes = kfs.len();
+        report.replaced_scale =
+            replace_keyframes_in_range(clip, KeyframeProp::Scale, range, kfs);
+    }
+
+    if options.apply_rotation {
+        let base = clip.transform.rotation_deg;
+        let points: Vec<(f64, [f64; 1])> = samples
+            .iter()
+            .map(|s| {
+                let rel = if s.rotation_deg.is_finite() {
+                    s.rotation_deg
+                } else {
+                    0.0
+                };
+                (s.t, [rel])
+            })
+            .collect();
+        let kept = decimate_capped(
+            &points,
+            options.rotation_tolerance_deg,
+            options.max_keyframes_per_property,
+            &|interp, actual| (interp[0] - actual[0]).abs(),
+        );
+        let rel_kfs: Vec<Keyframe> = kept
+            .iter()
+            .map(|&i| Keyframe {
+                t: points[i].0,
+                v: points[i].1[0],
+                interp: Interp::Linear,
+            })
+            .collect();
+        report.max_rotation_error_deg = points
+            .iter()
+            .map(|(t, v)| (eval_keyframes(&rel_kfs, *t, 0.0) - v[0]).abs())
+            .fold(0.0, f64::max);
+        let kfs: Vec<Keyframe> = rel_kfs
+            .iter()
+            .map(|k| Keyframe {
+                v: base + k.v,
+                ..*k
+            })
+            .collect();
+        report.rotation_keyframes = kfs.len();
+        report.replaced_rotation =
+            replace_keyframes_in_range(clip, KeyframeProp::Rotation, range, kfs);
+    }
+
+    report
 }

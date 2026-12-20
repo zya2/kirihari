@@ -3756,7 +3756,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "ves-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "cpal",
  "eframe",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "ves-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3777,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "ves-media"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "fontdb",

@@ -247,6 +247,15 @@ enum Command {
         height: u32,
         fps: f64,
     },
+    /// Inserts an analysed motion track at `index` (the inverse of
+    /// a removal restores the exact position in the list).
+    InsertMotionTrack {
+        track: MotionTrack,
+        index: usize,
+    },
+    RemoveMotionTrack {
+        id: u64,
+    },
     /// Applies `inner`, then replaces the whole transition list with
     /// `transitions`. Wraps every inverse produced by
     /// `Editor::execute` so that orphan-transition pruning is undone
@@ -1022,6 +1031,37 @@ impl Command {
                     width: old.0,
                     height: old.1,
                     fps: old.2,
+                })
+            }
+            Command::InsertMotionTrack { track, index } => {
+                if project.motion_track(track.id).is_some() {
+                    return Err(EditError::InvalidRange(
+                        "同じIDのモーショントラックが既にあります".into(),
+                    ));
+                }
+                // The source clip may have been deleted while the
+                // analysis ran in the background; storing the track
+                // then would leave an orphan nothing can apply.
+                if project.find_clip(track.source_clip_id).is_none() {
+                    return Err(EditError::ClipNotFound(track.source_clip_id));
+                }
+                let id = track.id;
+                let index = index.min(project.motion_tracks.len());
+                project.motion_tracks.insert(index, track);
+                Ok(Command::RemoveMotionTrack { id })
+            }
+            Command::RemoveMotionTrack { id } => {
+                let index = project
+                    .motion_tracks
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(|| {
+                        EditError::InvalidRange("モーショントラックが見つかりません".into())
+                    })?;
+                let removed = project.motion_tracks.remove(index);
+                Ok(Command::InsertMotionTrack {
+                    track: removed,
+                    index,
                 })
             }
             Command::RestoreTransitions { inner, transitions } => {
@@ -1824,11 +1864,7 @@ impl Editor {
 
     /// Freezes a media clip at a source instant (`None` unfreezes).
     /// The clip duration then trims freely and audio is silent.
-    pub fn set_freeze(
-        &mut self,
-        clip_id: ClipId,
-        freeze_at: Option<f64>,
-    ) -> Result<(), EditError> {
+    pub fn set_freeze(&mut self, clip_id: ClipId, freeze_at: Option<f64>) -> Result<(), EditError> {
         if let Some(f) = freeze_at {
             if !f.is_finite() || f < 0.0 {
                 return Err(EditError::InvalidRange("フリーズ位置が不正です".into()));
@@ -1967,6 +2003,32 @@ impl Editor {
         fps: f64,
     ) -> Result<(), EditError> {
         self.execute(Command::SetProjectSettings { width, height, fps })
+    }
+
+    // ---------- motion tracks ----------
+
+    /// Stores an analysed motion track as a single undo step.
+    /// `track.id` must come from [`Project::alloc_id`] and its
+    /// source clip must still exist (it may have been deleted while
+    /// the analysis ran in the background). Returns the track id.
+    pub fn add_motion_track(&mut self, track: MotionTrack) -> Result<u64, EditError> {
+        if track.points.is_empty() || track.points.len() > 2 {
+            return Err(EditError::InvalidRange("追跡点は1点または2点です".into()));
+        }
+        let id = track.id;
+        let index = self.project.motion_tracks.len();
+        self.execute(Command::InsertMotionTrack { track, index })?;
+        Ok(id)
+    }
+
+    /// Removes a motion track as a single undo step, returning it.
+    pub fn remove_motion_track(&mut self, id: u64) -> Result<MotionTrack, EditError> {
+        let removed =
+            self.project.motion_track(id).cloned().ok_or_else(|| {
+                EditError::InvalidRange("モーショントラックが見つかりません".into())
+            })?;
+        self.execute(Command::RemoveMotionTrack { id })?;
+        Ok(removed)
     }
 
     pub fn mark_saved(&mut self) {

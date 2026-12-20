@@ -33,12 +33,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ves_core::io::{self as core_io, AUTOSAVE_INTERVAL};
 use ves_core::{
-    Clip, ClipId, ClipKind, Editor, Effects, Interp, KeyframeProp, Keyframes, MediaId, MediaKind,
-    NewClip, OutlineLayer, Project, TextAlign, TextAnimKind, TextProps, TrackId, TrackKind,
-    Transform, Transition, TransitionId, TransitionKind, FPS_PRESETS, MAX_SPEED, MIN_SPEED,
-    RESOLUTION_PRESETS,
+    apply_motion_track, Clip, ClipId, ClipKind, Editor, Effects, Interp, KeyframeProp, Keyframes,
+    MediaId, MediaKind, MotionTrack, NewClip, OutlineLayer, Project, TextAlign, TextAnimKind,
+    TextProps, TrackId, TrackKind, TrackingApplyReport, TrackingSample, Transform, Transition,
+    TransitionId, TransitionKind, FPS_PRESETS, MAX_SPEED, MIN_SPEED, RESOLUTION_PRESETS,
 };
-use ves_media::{AudioShared, FfmpegTools, PreviewAudio, PreviewEngine, PreviewScale};
+use ves_media::{
+    AudioShared, FfmpegTools, PreviewAudio, PreviewEngine, PreviewScale, TrackDirection,
+};
 
 const DEFAULT_TRACK_HEIGHT: f32 = 56.0;
 const RULER_HEIGHT: f32 = 30.0;
@@ -65,6 +67,12 @@ const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(47, 47, 47);
 const ROW_BG_A: egui::Color32 = egui::Color32::from_rgb(30, 30, 30);
 const ROW_BG_B: egui::Color32 = egui::Color32::from_rgb(37, 37, 37);
 const TRANSITION_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(120, 84, 16, 160);
+// Motion-tracking overlay colours (program monitor + confidence graph).
+const TRACK_POINT: egui::Color32 = egui::Color32::from_rgb(255, 210, 60);
+const TRACK_TEMPLATE: egui::Color32 = egui::Color32::from_rgb(80, 200, 255);
+const TRACK_PATH: egui::Color32 = egui::Color32::from_rgb(90, 220, 130);
+const TRACK_LOW: egui::Color32 = egui::Color32::from_rgb(255, 90, 70);
+const TRACK_WARN: egui::Color32 = egui::Color32::from_rgb(230, 170, 60);
 
 /// Candidate system fonts with Japanese glyphs, tried in order. egui's
 /// bundled font has no Japanese glyphs; without this the UI is tofu.
@@ -328,6 +336,199 @@ fn rotated_corners(centre: egui::Pos2, size: egui::Vec2, deg: f64) -> [egui::Pos
         rotate_point(centre, centre + egui::vec2(half.x, half.y), deg),
         rotate_point(centre, centre + egui::vec2(-half.x, half.y), deg),
     ]
+}
+
+/// Program-monitor screen position -> canvas coordinates (project
+/// pixels, centre origin — the coordinate system of
+/// `Transform::x/y` and of motion-track points/samples).
+/// `project_rect` is the fitted canvas rectangle inside the monitor,
+/// exactly as the chroma-key eyedropper maps its click.
+fn monitor_pos_to_canvas(
+    pos: egui::Pos2,
+    project_rect: egui::Rect,
+    project_width: u32,
+    project_height: u32,
+) -> [f64; 2] {
+    let w = project_width.max(1) as f64;
+    let h = project_height.max(1) as f64;
+    [
+        (pos.x - project_rect.left()) as f64 / project_rect.width().max(1.0) as f64 * w - w / 2.0,
+        (pos.y - project_rect.top()) as f64 / project_rect.height().max(1.0) as f64 * h - h / 2.0,
+    ]
+}
+
+/// Inverse of [`monitor_pos_to_canvas`]: canvas point -> monitor
+/// screen position, for drawing track points / paths.
+fn canvas_to_monitor(
+    point: [f64; 2],
+    project_rect: egui::Rect,
+    project_width: u32,
+    project_height: u32,
+) -> egui::Pos2 {
+    let w = project_width.max(1) as f64;
+    let h = project_height.max(1) as f64;
+    egui::pos2(
+        project_rect.left() + ((point[0] + w / 2.0) / w) as f32 * project_rect.width(),
+        project_rect.top() + ((point[1] + h / 2.0) / h) as f32 * project_rect.height(),
+    )
+}
+
+/// Confidence summary of an analysed track for the inspector:
+/// `(min, mean, low_sample_count, low_ranges)`. A sample counts as
+/// low below 0.5 (the engine's lost threshold: the position there
+/// is a velocity prediction, not a real match); consecutive low
+/// samples merge into one `(first_t, last_t)` timeline range.
+fn track_confidence_summary(track: &MotionTrack) -> (f64, f64, usize, Vec<(f64, f64)>) {
+    if track.samples.is_empty() {
+        return (0.0, 0.0, 0, Vec::new());
+    }
+    let mut min = f64::INFINITY;
+    let mut sum = 0.0;
+    let mut low_count = 0usize;
+    let mut ranges: Vec<(f64, f64)> = Vec::new();
+    for s in &track.samples {
+        min = min.min(s.confidence);
+        sum += s.confidence;
+        if s.confidence < 0.5 {
+            low_count += 1;
+            match ranges.last_mut() {
+                // Samples are one frame apart; a gap clearly wider
+                // than the previous step starts a new range. The
+                // fixed 0.25s tolerance covers up to ~4fps projects
+                // while keeping separate occlusions separate.
+                Some((_, end)) if s.t - *end <= 0.25 => *end = s.t,
+                _ => ranges.push((s.t, s.t)),
+            }
+        }
+    }
+    (min, sum / track.samples.len() as f64, low_count, ranges)
+}
+
+/// Short clip label for dropdowns/lists: `V2 / テロップ: …（開始 0:01.0）`.
+fn clip_label(project: &Project, track: &ves_core::Track, clip: &Clip) -> String {
+    let name = if let Some(props) = clip.text_props() {
+        let head: String = props.text.chars().take(16).collect();
+        format!("テロップ: {head}")
+    } else {
+        clip.media_id()
+            .and_then(|id| project.media(id))
+            .map(|m| m.display_name().to_string())
+            .unwrap_or_else(|| "クリップ".to_string())
+    };
+    format!(
+        "{} / {}（開始 {}）",
+        track.name,
+        name,
+        fmt_time(clip.timeline_start)
+    )
+}
+
+/// Warning when the tracking engine cannot model the source clip's
+/// crop/flip effects (points would be offset); `None` when clean.
+fn tracking_crop_flip_warning(clip: &Clip) -> Option<String> {
+    let fx = &clip.effects;
+    let cropped =
+        fx.crop.left > 0.0 || fx.crop.top > 0.0 || fx.crop.right > 0.0 || fx.crop.bottom > 0.0;
+    match (cropped, fx.flip_h || fx.flip_v) {
+        (true, true) => Some(
+            "警告: このクリップにはクロップと反転が付いています。追跡はクロップ・反転を考慮しないため、点の対応がずれます"
+                .to_string(),
+        ),
+        (true, false) => Some(
+            "警告: このクリップにはクロップが付いています。追跡はクロップを考慮しないため、点の対応がずれます"
+                .to_string(),
+        ),
+        (false, true) => Some(
+            "警告: このクリップには反転が付いています。追跡は反転を考慮しないため、点の対応がずれます"
+                .to_string(),
+        ),
+        (false, false) => None,
+    }
+}
+
+/// Dry-run of applying `track` to `target` (on a clone), for the
+/// pre-apply replacement count/range display. Scale/rotation are
+/// only honoured for two-point tracks.
+fn tracking_apply_preview(
+    target: &Clip,
+    track: &MotionTrack,
+    offset: [f64; 2],
+    apply_scale: bool,
+    apply_rotation: bool,
+) -> TrackingApplyReport {
+    let two = track.is_two_point();
+    let mut clone = target.clone();
+    apply_motion_track(
+        &mut clone,
+        track,
+        offset,
+        apply_scale && two,
+        apply_rotation && two,
+    )
+}
+
+/// Applies `track` to the target clip through the editor as a
+/// single undo step (`set_clip_keyframes` with the whole resulting
+/// keyframe set). Returns the apply report, or a Japanese error
+/// message (target gone, no time overlap, locked track, …).
+fn apply_tracking_to_editor(
+    editor: &mut Editor,
+    target_id: ClipId,
+    track: &MotionTrack,
+    offset: [f64; 2],
+    apply_scale: bool,
+    apply_rotation: bool,
+) -> Result<TrackingApplyReport, String> {
+    let (_, target) = editor
+        .project
+        .find_clip(target_id)
+        .map(|(t, c)| (t.id, c.clone()))
+        .ok_or_else(|| "適用先クリップが見つかりません".to_string())?;
+    let two = track.is_two_point();
+    let mut clone = target;
+    let report = apply_motion_track(
+        &mut clone,
+        track,
+        offset,
+        apply_scale && two,
+        apply_rotation && two,
+    );
+    if report.samples_in_range == 0 {
+        return Err(
+            "適用先クリップとトラックの時間が重なっていないため、キーフレームを書けません"
+                .to_string(),
+        );
+    }
+    editor
+        .set_clip_keyframes(target_id, clone.keyframes)
+        .map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+/// Stores a finished analysis in the project as one undo step
+/// (allocating the track id). Returns the new track id.
+#[allow(clippy::too_many_arguments)]
+fn save_analyzed_track(
+    editor: &mut Editor,
+    source_clip_id: ClipId,
+    points: Vec<[f64; 2]>,
+    template_size: f64,
+    search_range: f64,
+    start_time: f64,
+    samples: Vec<TrackingSample>,
+) -> Result<u64, String> {
+    let id = editor.project.alloc_id();
+    editor
+        .add_motion_track(MotionTrack {
+            id,
+            source_clip_id,
+            points,
+            template_size,
+            search_range,
+            start_time,
+            samples,
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -690,6 +891,82 @@ struct SubtitleRunning {
     track_name: String,
 }
 
+/// Analysis direction choice in the tracking section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackDirUi {
+    Forward,
+    Backward,
+    Both,
+}
+
+impl TrackDirUi {
+    fn label(&self) -> &'static str {
+        match self {
+            TrackDirUi::Forward => "順方向",
+            TrackDirUi::Backward => "逆方向",
+            TrackDirUi::Both => "両方向",
+        }
+    }
+    fn to_engine(&self) -> TrackDirection {
+        match self {
+            TrackDirUi::Forward => TrackDirection::Forward,
+            TrackDirUi::Backward => TrackDirection::Backward,
+            TrackDirUi::Both => TrackDirection::Both,
+        }
+    }
+}
+
+/// Points picked on the program monitor, not yet analysed. The
+/// points are canvas-centre-origin project pixels at `start_time`
+/// (the playhead position when picking started).
+#[derive(Clone)]
+struct TrackingDraft {
+    source_clip_id: ClipId,
+    points: Vec<[f64; 2]>,
+    start_time: f64,
+}
+
+enum TrackingMsg {
+    Progress(f64),
+    Done(Result<Vec<TrackingSample>, String>),
+}
+
+/// A running background tracking analysis. The draft/settings it
+/// was started with are kept so the result can be stored even if
+/// the user changes the section controls meanwhile.
+struct TrackingRunning {
+    receiver: Receiver<TrackingMsg>,
+    cancel: Arc<AtomicBool>,
+    progress: f64,
+    started: Instant,
+    source_clip_id: ClipId,
+    points: Vec<[f64; 2]>,
+    template_size: f64,
+    search_range: f64,
+    start_time: f64,
+}
+
+/// An apply that would replace existing keyframes and is waiting
+/// for the user's confirmation. Any change to the apply settings
+/// makes it stale (checked against the current settings).
+#[derive(Clone, Copy, PartialEq)]
+struct PendingTrackApply {
+    track_id: u64,
+    target_clip_id: ClipId,
+    offset: [f64; 2],
+    apply_scale: bool,
+    apply_rotation: bool,
+    report: TrackingApplyReport,
+}
+
+/// Cached dry-run report for the apply preview line, keyed by
+/// everything that can change the result (including `edit_rev`,
+/// which every committed/live edit bumps).
+struct TrackApplyPreviewCache {
+    key: (u64, ClipId, u64, u64, bool, bool, u64),
+    report: TrackingApplyReport,
+}
+
 fn fmt_bytes(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{:.2} GB", bytes as f64 / 1e9)
@@ -823,6 +1100,32 @@ struct App {
     /// Last streamed program frame RGBA (eyedropper sampling while
     /// playing; the paused still frame lives in `still_rgba`).
     engine_rgba: Option<(u32, u32, Vec<u8>)>,
+    // Motion tracking section (effect controls + monitor overlay).
+    /// Desired point count: 1 (position) or 2 (+ scale/rotation).
+    track_point_count: usize,
+    track_template_size: f64,
+    track_search_range: f64,
+    track_direction: TrackDirUi,
+    /// Points picked on the monitor, awaiting analysis.
+    track_draft: Option<TrackingDraft>,
+    /// Point-picking mode armed: monitor clicks place/drag points
+    /// instead of moving the selected clip.
+    track_pick_armed: bool,
+    /// Draft point index currently being dragged on the monitor.
+    track_drag_point: Option<usize>,
+    track_job: Option<TrackingRunning>,
+    /// Selected analysed track (path drawn on the monitor).
+    selected_motion_track: Option<u64>,
+    /// Apply destination clip.
+    track_target_clip: Option<ClipId>,
+    track_offset_x: f64,
+    track_offset_y: f64,
+    track_apply_scale: bool,
+    track_apply_rotation: bool,
+    track_pending_apply: Option<PendingTrackApply>,
+    track_apply_preview: Option<TrackApplyPreviewCache>,
+    /// Last tracking result/error line shown in the section.
+    track_last_result: Option<(String, bool)>,
     proxy_entries: Vec<ProxyEntry>,
     proxy_running: Option<ProxyRunning>,
     proxy_tx: Sender<ProxyMsg>,
@@ -1022,6 +1325,23 @@ impl App {
             builtin_luts_cache: None,
             chroma_pick_for: None,
             engine_rgba: None,
+            track_point_count: 1,
+            track_template_size: 96.0,
+            track_search_range: 64.0,
+            track_direction: TrackDirUi::Both,
+            track_draft: None,
+            track_pick_armed: false,
+            track_drag_point: None,
+            track_job: None,
+            selected_motion_track: None,
+            track_target_clip: None,
+            track_offset_x: 0.0,
+            track_offset_y: 0.0,
+            track_apply_scale: false,
+            track_apply_rotation: false,
+            track_pending_apply: None,
+            track_apply_preview: None,
+            track_last_result: None,
             proxy_entries: Vec::new(),
             proxy_running: None,
             proxy_tx,
@@ -1186,6 +1506,32 @@ impl App {
                     app.source_out = 3.5;
                     app.source_t = 1.0;
                 }
+            }
+        }
+        if std::env::var("VES_TRACKING_DEMO").is_ok() {
+            // Screenshot/demo seed (like VES_PAGE): select the source
+            // clip of the first analysed motion track, restore its
+            // picked points as the draft (template/search boxes on
+            // the monitor), select the track (path overlay) and aim
+            // the apply controls at another clip.
+            if let Some(track) = app.editor.project.motion_tracks.first().cloned() {
+                if let Some((track_row, _)) = app.editor.project.find_clip(track.source_clip_id) {
+                    app.selected_clip = Some((track_row.id, track.source_clip_id));
+                    app.selected_track = Some(track_row.id);
+                }
+                app.selected_motion_track = Some(track.id);
+                app.track_point_count = track.points.len().clamp(1, 2);
+                app.track_template_size = track.template_size;
+                app.track_search_range = track.search_range;
+                app.track_draft = Some(TrackingDraft {
+                    source_clip_id: track.source_clip_id,
+                    points: track.points.clone(),
+                    start_time: track.start_time,
+                });
+                app.track_apply_scale = track.is_two_point();
+                app.track_apply_rotation = track.is_two_point();
+                app.track_offset_y = -90.0;
+                app.track_target_clip = app.suggest_track_target(&track);
             }
         }
         app
@@ -2293,6 +2639,305 @@ impl App {
         }
     }
 
+    // ---------- motion tracking ----------
+
+    /// Clears all tracking UI state (project switch): a running
+    /// analysis is cancelled so its result can never land in the
+    /// newly opened project.
+    fn reset_tracking_state(&mut self) {
+        if let Some(job) = &self.track_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.track_job = None;
+        self.track_draft = None;
+        self.track_pick_armed = false;
+        self.track_drag_point = None;
+        self.selected_motion_track = None;
+        self.track_target_clip = None;
+        self.track_pending_apply = None;
+        self.track_apply_preview = None;
+        self.track_last_result = None;
+    }
+
+    /// A sensible default apply destination for `track`: a telop
+    /// clip overlapping the track's span first (the common case —
+    /// a label following the subject), then any other video-track
+    /// clip overlapping it, then the source clip itself.
+    fn suggest_track_target(&self, track: &MotionTrack) -> Option<ClipId> {
+        let (t0, t1) = track
+            .time_range()
+            .unwrap_or((track.start_time, track.start_time));
+        let overlaps = |c: &Clip| c.timeline_start < t1 && c.timeline_end() > t0;
+        let project = &self.editor.project;
+        for want_text in [true, false] {
+            for row in project.tracks.iter().filter(|t| t.kind == TrackKind::Video) {
+                for clip in &row.clips {
+                    if clip.id != track.source_clip_id
+                        && clip.is_text() == want_text
+                        && overlaps(clip)
+                    {
+                        return Some(clip.id);
+                    }
+                }
+            }
+        }
+        Some(track.source_clip_id)
+    }
+
+    /// Arms point-picking for `clip` (or disarms when already
+    /// armed). Picking happens at the current playhead: an existing
+    /// draft for the same clip at (nearly) the same time is kept
+    /// for adjustment, otherwise the draft restarts at the
+    /// playhead so points always belong to the frame on screen.
+    fn toggle_tracking_pick(&mut self, clip: &Clip) {
+        if self.track_pick_armed {
+            self.track_pick_armed = false;
+            self.track_drag_point = None;
+            self.set_status("追跡点の設定を終了しました");
+            return;
+        }
+        if self.playhead < clip.timeline_start - ves_core::EPS
+            || self.playhead >= clip.timeline_end() - ves_core::EPS
+        {
+            self.set_status(format!(
+                "再生ヘッドをクリップの範囲内（{}〜{}）に置いてから追跡点を設定してください",
+                fmt_time(clip.timeline_start),
+                fmt_time(clip.timeline_end())
+            ));
+            return;
+        }
+        self.stop_playback();
+        self.chroma_pick_for = None;
+        let frame = 1.0 / self.editor.project.fps.max(1.0);
+        let keep = self
+            .track_draft
+            .as_ref()
+            .map(|d| d.source_clip_id == clip.id && (d.start_time - self.playhead).abs() <= frame)
+            .unwrap_or(false);
+        if !keep {
+            self.track_draft = Some(TrackingDraft {
+                source_clip_id: clip.id,
+                points: Vec::new(),
+                start_time: self.playhead,
+            });
+        } else if let Some(draft) = &mut self.track_draft {
+            draft.points.truncate(self.track_point_count);
+        }
+        self.track_pick_armed = true;
+        self.track_drag_point = None;
+        let placed = self
+            .track_draft
+            .as_ref()
+            .map(|d| d.points.len())
+            .unwrap_or(0);
+        self.set_status(format!(
+            "追跡点を設定中（{placed}/{}点）: プログラムモニタで追跡したい部分をクリックしてください。点はドラッグで微調整、右クリックで終了",
+            self.track_point_count
+        ));
+    }
+
+    /// Starts the background analysis for the current draft on
+    /// `clip`. Validation that can fail instantly (no FFmpeg,
+    /// freeze/ramp, incomplete points) is reported synchronously;
+    /// everything else surfaces from the engine via the job.
+    fn start_tracking_analysis(&mut self, clip: &Clip) {
+        if self.track_job.is_some() {
+            return;
+        }
+        let fail = |app: &mut Self, msg: String| {
+            app.track_last_result = Some((msg.clone(), true));
+            app.set_status(msg);
+        };
+        let Some(tools) = self.tools.clone() else {
+            fail(
+                self,
+                "FFmpegが無いためモーショントラッキングを解析できません".into(),
+            );
+            return;
+        };
+        let Some(draft) = self.track_draft.clone() else {
+            fail(self, "先に「追跡点を設定」で追跡点を置いてください".into());
+            return;
+        };
+        if draft.source_clip_id != clip.id || draft.points.len() != self.track_point_count {
+            fail(
+                self,
+                format!(
+                    "追跡点が{}点そろっていません（現在{}点）。プログラムモニタで点を置いてください",
+                    self.track_point_count,
+                    draft.points.len()
+                ),
+            );
+            return;
+        }
+        let Some(media) = clip
+            .media_id()
+            .and_then(|id| self.editor.project.media(id))
+            .cloned()
+        else {
+            fail(self, "動画クリップだけが追跡できます".into());
+            return;
+        };
+        if media.kind != MediaKind::Video {
+            fail(self, "動画クリップだけが追跡できます".into());
+            return;
+        }
+        if clip.freeze_at.is_some() {
+            fail(
+                self,
+                "フリーズフレームのクリップは追跡できません（映像が静止しています）".into(),
+            );
+            return;
+        }
+        if clip.has_speed_ramp() {
+            fail(
+                self,
+                "速度ランプ（速度キーフレーム）のあるクリップは追跡できません。速度を一定にしてから解析してください"
+                    .into(),
+            );
+            return;
+        }
+        // Settle any live slider/drag edit so the analysed project
+        // snapshot matches what the user sees.
+        self.commit_snapshot();
+        self.stop_playback();
+        self.track_pick_armed = false;
+        self.track_drag_point = None;
+        let project = self.editor.project.clone();
+        let clip = project
+            .find_clip(clip.id)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_else(|| clip.clone());
+        let points = draft.points.clone();
+        let template_size = self.track_template_size;
+        let search_range = self.track_search_range;
+        let start_time = draft.start_time;
+        let direction = self.track_direction.to_engine();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let (tx, rx): (Sender<TrackingMsg>, Receiver<TrackingMsg>) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let last_sent = std::cell::Cell::new(-1.0f64);
+            let req = ves_media::TrackRequest::new(
+                &tools,
+                &project,
+                &clip,
+                &media,
+                points,
+                template_size,
+                search_range,
+                start_time,
+                direction,
+            );
+            let result = ves_media::analyze_tracking(
+                &req,
+                &|p| {
+                    // Throttle: the engine reports per frame, the
+                    // progress bar only needs ~0.5% steps.
+                    if p >= 1.0 || p - last_sent.get() >= 0.005 {
+                        last_sent.set(p);
+                        let _ = progress_tx.send(TrackingMsg::Progress(p));
+                    }
+                },
+                &cancel_thread,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(TrackingMsg::Done(result));
+        });
+        self.track_job = Some(TrackingRunning {
+            receiver: rx,
+            cancel,
+            progress: 0.0,
+            started: Instant::now(),
+            source_clip_id: draft.source_clip_id,
+            points: draft.points,
+            template_size,
+            search_range,
+            start_time,
+        });
+        self.track_last_result = None;
+        self.set_status("モーショントラッキングを解析中…（キャンセルできます）");
+    }
+
+    fn poll_tracking(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.track_job else {
+            return;
+        };
+        let mut done: Option<Result<Vec<TrackingSample>, String>> = None;
+        while let Ok(msg) = job.receiver.try_recv() {
+            match msg {
+                TrackingMsg::Progress(p) => job.progress = p.clamp(0.0, 1.0),
+                TrackingMsg::Done(result) => done = Some(result),
+            }
+        }
+        let Some(result) = done else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+        let job = self.track_job.take().unwrap();
+        let elapsed = job.started.elapsed().as_secs_f64();
+        match result {
+            Ok(samples) => {
+                self.commit_snapshot();
+                match save_analyzed_track(
+                    &mut self.editor,
+                    job.source_clip_id,
+                    job.points.clone(),
+                    job.template_size,
+                    job.search_range,
+                    job.start_time,
+                    samples,
+                ) {
+                    Ok(id) => {
+                        self.selected_motion_track = Some(id);
+                        self.track_pending_apply = None;
+                        self.track_apply_preview = None;
+                        // The stored track now carries the points;
+                        // clear the draft so its boxes do not draw
+                        // over the analysed path.
+                        if self
+                            .track_draft
+                            .as_ref()
+                            .map(|d| d.source_clip_id == job.source_clip_id)
+                            .unwrap_or(false)
+                        {
+                            self.track_draft = None;
+                        }
+                        if let Some(track) = self.editor.project.motion_track(id).cloned() {
+                            let (min_conf, _, low_count, _) = track_confidence_summary(&track);
+                            self.track_target_clip = self.suggest_track_target(&track);
+                            let msg = format!(
+                                "解析完了: {}サンプル（{}〜{}、最小信頼度{:.2}{}、所要{:.1}秒）。適用先を選んで「適用」してください（Undoで解析結果を取り消せます）",
+                                track.samples.len(),
+                                fmt_time(track.time_range().map(|r| r.0).unwrap_or(0.0)),
+                                fmt_time(track.time_range().map(|r| r.1).unwrap_or(0.0)),
+                                min_conf,
+                                if low_count > 0 {
+                                    format!("、低信頼{low_count}フレーム")
+                                } else {
+                                    String::new()
+                                },
+                                elapsed
+                            );
+                            self.track_last_result = Some((msg.clone(), false));
+                            self.set_status(msg);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("解析結果を保存できませんでした: {e}");
+                        self.track_last_result = Some((msg.clone(), true));
+                        self.set_status(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                self.track_last_result = Some((e.clone(), true));
+                self.set_status(e);
+            }
+        }
+    }
+
     fn import_srt(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("SRT字幕を読み込む")
@@ -3145,6 +3790,7 @@ impl App {
         match core_io::load_project(&load_path) {
             Ok(project) => {
                 self.stop_playback();
+                self.reset_tracking_state();
                 self.editor = Editor::new(project);
                 self.editor.dirty = recovered;
                 self.project_path = Some(path);
@@ -3797,6 +4443,7 @@ impl App {
                 i.key_pressed(egui::Key::K) && !i.modifiers.ctrl,
                 i.key_pressed(egui::Key::L) && !i.modifiers.ctrl,
                 i.modifiers.shift,
+                i.key_pressed(egui::Key::Escape),
             )
         });
         let (
@@ -3824,6 +4471,7 @@ impl App {
             k_key,
             l_key,
             shift,
+            escape,
         ) = keys;
         if space {
             self.toggle_playback();
@@ -3909,6 +4557,12 @@ impl App {
         }
         if l_key {
             self.shuttle_forward();
+        }
+        if escape && (self.track_pick_armed || self.chroma_pick_for.is_some()) {
+            self.track_pick_armed = false;
+            self.track_drag_point = None;
+            self.chroma_pick_for = None;
+            self.set_status("モニタ上の点設定／スポイトを終了しました");
         }
     }
 
@@ -4207,11 +4861,8 @@ impl App {
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Kirihari v{}",
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .color(TEXT_DIM),
+                        egui::RichText::new(format!("Kirihari v{}", env!("CARGO_PKG_VERSION")))
+                            .color(TEXT_DIM),
                     );
                 });
             });
@@ -5030,8 +5681,16 @@ impl App {
             // Eyedropper armed: the next click samples the key
             // colour instead of dragging the selected clip.
             self.eyedropper_overlay(ui, project_rect);
+            self.draw_tracking_overlay(ui, project_rect);
+        } else if self.track_pick_armed {
+            // Tracking point picking: clicks place/drag draft
+            // points instead of moving the selected clip.
+            self.tracking_pick_overlay(ui, project_rect);
         } else if direct {
             self.monitor_overlay(ui, project_rect, scale);
+            self.draw_tracking_overlay(ui, project_rect);
+        } else {
+            self.draw_tracking_overlay(ui, project_rect);
         }
         // Centre snap guide lines while dragging (above overlay).
         let snap_colour = egui::Color32::from_rgb(255, 210, 60);
@@ -5141,6 +5800,262 @@ impl App {
                     "現在のフレームを取得できないためスポイトできません。再生を止めてフレームが表示されてから、もう一度クリックしてください",
                 );
             }
+        }
+    }
+
+    /// Draws the draft tracking points with their template/search
+    /// boxes and the selected analysed track's path (low-confidence
+    /// stretches in red, the current-time point highlighted) over
+    /// the program monitor. Pure drawing; interaction lives in
+    /// [`App::tracking_pick_overlay`].
+    fn draw_tracking_overlay(&self, ui: &mut egui::Ui, project_rect: egui::Rect) {
+        let (pw, ph) = (self.editor.project.width, self.editor.project.height);
+        let scale = project_rect.width() / pw.max(1) as f32;
+        let painter = ui.painter_at(project_rect);
+
+        // Analysed path of the selected track.
+        if let Some(track) = self
+            .selected_motion_track
+            .and_then(|id| self.editor.project.motion_track(id))
+        {
+            // Decimate for drawing: at most ~600 segments however
+            // long the analysis is.
+            let step = (track.samples.len() / 600).max(1);
+            let mut prev: Option<(egui::Pos2, f64)> = None;
+            for (i, s) in track.samples.iter().enumerate() {
+                if i % step != 0 && i + 1 != track.samples.len() {
+                    continue;
+                }
+                let pos = canvas_to_monitor([s.x, s.y], project_rect, pw, ph);
+                if let Some((prev_pos, prev_conf)) = prev {
+                    let low = prev_conf.min(s.confidence) < 0.5;
+                    painter.line_segment(
+                        [prev_pos, pos],
+                        egui::Stroke::new(2.0, if low { TRACK_LOW } else { TRACK_PATH }),
+                    );
+                }
+                prev = Some((pos, s.confidence));
+            }
+            // Picked points at the analysis start.
+            for p in &track.points {
+                let pos = canvas_to_monitor(*p, project_rect, pw, ph);
+                painter.circle_stroke(pos, 5.0, egui::Stroke::new(1.5, TRACK_PATH));
+            }
+            // Current-time point, only while the playhead is inside
+            // the analysed span (sample_at clamps outside it).
+            if let Some((t0, t1)) = track.time_range() {
+                if self.playhead >= t0 && self.playhead <= t1 {
+                    if let Some(s) = track.sample_at(self.playhead) {
+                        let pos = canvas_to_monitor([s.x, s.y], project_rect, pw, ph);
+                        let colour = if s.confidence < 0.5 {
+                            TRACK_LOW
+                        } else {
+                            TRACK_POINT
+                        };
+                        painter.circle_filled(pos, 5.0, colour);
+                        painter.circle_stroke(
+                            pos,
+                            9.0,
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Draft points + template/search boxes. The search box is
+        // the template box grown by the search radius on each side
+        // (the template centre may move ±search_range per frame).
+        let draft_visible = self.track_draft.as_ref().filter(|draft| {
+            self.track_pick_armed
+                || self.selected_clip.map(|(_, id)| id) == Some(draft.source_clip_id)
+        });
+        if let Some(draft) = draft_visible {
+            let template_half = (self.track_template_size as f32 * scale) / 2.0;
+            let search_half = template_half + self.track_search_range as f32 * scale;
+            let mut centres = Vec::new();
+            for (i, p) in draft.points.iter().enumerate() {
+                let centre = canvas_to_monitor(*p, project_rect, pw, ph);
+                centres.push(centre);
+                let search_rect = egui::Rect::from_center_size(
+                    centre,
+                    egui::vec2(search_half * 2.0, search_half * 2.0),
+                );
+                painter.rect_stroke(
+                    search_rect,
+                    0.0,
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 210, 60, 140),
+                    ),
+                );
+                let template_rect = egui::Rect::from_center_size(
+                    centre,
+                    egui::vec2(template_half * 2.0, template_half * 2.0),
+                );
+                painter.rect_stroke(template_rect, 0.0, egui::Stroke::new(1.5, TRACK_TEMPLATE));
+                // Crosshair + centre dot + number label.
+                painter.line_segment(
+                    [
+                        centre + egui::vec2(-8.0, 0.0),
+                        centre + egui::vec2(8.0, 0.0),
+                    ],
+                    egui::Stroke::new(1.5, TRACK_POINT),
+                );
+                painter.line_segment(
+                    [
+                        centre + egui::vec2(0.0, -8.0),
+                        centre + egui::vec2(0.0, 8.0),
+                    ],
+                    egui::Stroke::new(1.5, TRACK_POINT),
+                );
+                painter.circle_filled(centre, 3.0, TRACK_POINT);
+                painter.circle_stroke(centre, 6.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+                painter.text(
+                    centre + egui::vec2(9.0, -14.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{}", i + 1),
+                    egui::FontId::proportional(12.0),
+                    TRACK_POINT,
+                );
+            }
+            if centres.len() == 2 {
+                painter.line_segment(
+                    [centres[0], centres[1]],
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 210, 60, 180),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Point-picking interaction on the program monitor (armed via
+    /// 「追跡点を設定」): click places a point (re-picking replaces
+    /// the nearest point once all are placed), dragging an existing
+    /// point adjusts it, right-click ends picking. Placing the
+    /// last point disarms automatically.
+    fn tracking_pick_overlay(&mut self, ui: &mut egui::Ui, project_rect: egui::Rect) {
+        let response = ui.interact(
+            project_rect,
+            egui::Id::new("program_monitor_tracking_pick"),
+            egui::Sense::click_and_drag(),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        self.draw_tracking_overlay(ui, project_rect);
+        let painter = ui.painter_at(project_rect);
+        let placed = self
+            .track_draft
+            .as_ref()
+            .map(|d| d.points.len())
+            .unwrap_or(0);
+        let hint = format!(
+            "追跡点を設定中（{placed}/{}点）: クリックで配置、点をドラッグで微調整、右クリックで終了",
+            self.track_point_count
+        );
+        let font = egui::FontId::proportional(12.0);
+        let galley = painter.layout_no_wrap(hint.clone(), font.clone(), TEXT);
+        let text_rect = egui::Rect::from_min_size(
+            project_rect.left_top() + egui::vec2(6.0, 6.0),
+            galley.size(),
+        );
+        painter.rect_filled(
+            text_rect.expand(4.0),
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+        );
+        painter.text(text_rect.min, egui::Align2::LEFT_TOP, hint, font, TEXT);
+
+        if response.secondary_clicked() {
+            self.track_pick_armed = false;
+            self.track_drag_point = None;
+            self.set_status("追跡点の設定を終了しました");
+            return;
+        }
+        let (pw, ph) = (self.editor.project.width, self.editor.project.height);
+        // Nearest existing draft point to a screen position.
+        let nearest = |app: &Self, pos: egui::Pos2| -> Option<(usize, f32)> {
+            app.track_draft.as_ref().and_then(|draft| {
+                draft
+                    .points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, canvas_to_monitor(*p, project_rect, pw, ph).distance(pos)))
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            })
+        };
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some((i, dist)) = nearest(self, pos) {
+                    if dist <= 14.0 {
+                        self.track_drag_point = Some(i);
+                    }
+                }
+            }
+        }
+        if response.dragged() {
+            if let (Some(pos), Some(i)) = (response.interact_pointer_pos(), self.track_drag_point) {
+                let point = monitor_pos_to_canvas(pos, project_rect, pw, ph);
+                if let Some(draft) = &mut self.track_draft {
+                    if let Some(slot) = draft.points.get_mut(i) {
+                        *slot = point;
+                    }
+                }
+            }
+        }
+        if response.drag_stopped() && self.track_drag_point.take().is_some() {
+            if let Some(draft) = &self.track_draft {
+                let coords: Vec<String> = draft
+                    .points
+                    .iter()
+                    .map(|p| format!("({:.0}, {:.0})", p[0], p[1]))
+                    .collect();
+                self.set_status(format!("追跡点を調整しました: {}", coords.join(" ")));
+            }
+            return;
+        }
+        if !response.clicked() {
+            return;
+        }
+        let Some(pos) = response.interact_pointer_pos() else {
+            return;
+        };
+        // A plain click on an existing point is not a re-pick.
+        if let Some((_, dist)) = nearest(self, pos) {
+            if dist <= 10.0 {
+                return;
+            }
+        }
+        let point = monitor_pos_to_canvas(pos, project_rect, pw, ph);
+        let nearest_index = nearest(self, pos).map(|(i, _)| i);
+        let Some(draft) = &mut self.track_draft else {
+            self.track_pick_armed = false;
+            return;
+        };
+        if draft.points.len() < self.track_point_count {
+            draft.points.push(point);
+        } else if let Some(i) = nearest_index {
+            // All points placed: re-pick replaces the nearest one.
+            draft.points[i] = point;
+        }
+        let placed = draft.points.len();
+        let coords: Vec<String> = draft
+            .points
+            .iter()
+            .map(|p| format!("({:.0}, {:.0})", p[0], p[1]))
+            .collect();
+        if placed >= self.track_point_count {
+            self.track_pick_armed = false;
+            self.set_status(format!(
+                "追跡点を設定しました: {}。テンプレート／探索範囲を確認して「解析」を押してください（直す場合はもう一度「追跡点を設定」）",
+                coords.join(" ")
+            ));
+        } else {
+            self.set_status(format!(
+                "追跡点{placed}を設定しました: {}。もう1点をクリックしてください",
+                coords.join(" ")
+            ));
         }
     }
 
@@ -5956,6 +6871,8 @@ impl App {
                     self.set_status("スポイトを取消しました");
                 } else {
                     self.chroma_pick_for = Some(id);
+                    self.track_pick_armed = false;
+                    self.track_drag_point = None;
                     self.set_status(
                         "スポイト: プログラムモニタでキー色にしたい背景をクリックしてください",
                     );
@@ -7493,6 +8410,722 @@ impl App {
         });
     }
 
+    /// 「適用」button handler: dry-runs the apply first; when it
+    /// would replace existing keyframes, asks for confirmation
+    /// (count + range shown in the section) instead of applying
+    /// straight away.
+    fn request_track_apply(&mut self, track_id: u64) {
+        let Some(target_id) = self.track_target_clip else {
+            self.set_status("適用先クリップを選んでください");
+            return;
+        };
+        let Some(track) = self.editor.project.motion_track(track_id).cloned() else {
+            self.set_status("モーショントラックが見つかりません");
+            return;
+        };
+        let Some((_, target)) = self
+            .editor
+            .project
+            .find_clip(target_id)
+            .map(|(t, c)| (t.id, c.clone()))
+        else {
+            self.set_status("適用先クリップが見つかりません");
+            return;
+        };
+        let offset = [self.track_offset_x, self.track_offset_y];
+        let report = tracking_apply_preview(
+            &target,
+            &track,
+            offset,
+            self.track_apply_scale,
+            self.track_apply_rotation,
+        );
+        if report.samples_in_range == 0 {
+            let msg =
+                "適用先クリップとトラックの時間が重なっていないため、キーフレームを書けません"
+                    .to_string();
+            self.track_last_result = Some((msg.clone(), true));
+            self.set_status(msg);
+            return;
+        }
+        if report.keyframes_replaced() > 0 {
+            self.track_pending_apply = Some(PendingTrackApply {
+                track_id,
+                target_clip_id: target_id,
+                offset,
+                apply_scale: self.track_apply_scale,
+                apply_rotation: self.track_apply_rotation,
+                report,
+            });
+            let (a, b) = report.replaced_range.unwrap_or((0.0, 0.0));
+            self.set_status(format!(
+                "既存キーフレーム{}件（{}〜{}）を置換します。よければ「置換して適用」を押してください",
+                report.keyframes_replaced(),
+                fmt_time(target.timeline_start + a),
+                fmt_time(target.timeline_start + b)
+            ));
+            return;
+        }
+        self.do_track_apply(track_id);
+    }
+
+    /// Performs the apply as one undo step and reports what was
+    /// written/replaced.
+    fn do_track_apply(&mut self, track_id: u64) {
+        let Some(target_id) = self.track_target_clip else {
+            self.set_status("適用先クリップを選んでください");
+            return;
+        };
+        let Some(track) = self.editor.project.motion_track(track_id).cloned() else {
+            self.set_status("モーショントラックが見つかりません");
+            return;
+        };
+        let target_start = self
+            .editor
+            .project
+            .find_clip(target_id)
+            .map(|(_, c)| c.timeline_start)
+            .unwrap_or(0.0);
+        // Settle live edits first so the undo order stays
+        // chronological (the apply is then exactly one undo step).
+        self.commit_snapshot();
+        let offset = [self.track_offset_x, self.track_offset_y];
+        match apply_tracking_to_editor(
+            &mut self.editor,
+            target_id,
+            &track,
+            offset,
+            self.track_apply_scale,
+            self.track_apply_rotation,
+        ) {
+            Ok(report) => {
+                self.track_pending_apply = None;
+                self.track_apply_preview = None;
+                self.bump_rev();
+                let mut parts = vec![format!("位置キーフレーム{}組", report.pos_keyframes)];
+                if report.scale_keyframes > 0 {
+                    parts.push(format!("スケール{}件", report.scale_keyframes));
+                }
+                if report.rotation_keyframes > 0 {
+                    parts.push(format!("回転{}件", report.rotation_keyframes));
+                }
+                let (a, b) = report.replaced_range.unwrap_or((0.0, 0.0));
+                let msg = format!(
+                    "トラッキングを適用しました: {}（範囲{}〜{}{}）。1回のUndoで戻せます",
+                    parts.join("、"),
+                    fmt_time(target_start + a),
+                    fmt_time(target_start + b),
+                    if report.keyframes_replaced() > 0 {
+                        format!("、既存{}件を置換", report.keyframes_replaced())
+                    } else {
+                        String::new()
+                    }
+                );
+                self.track_last_result = Some((msg.clone(), false));
+                self.set_status(msg);
+            }
+            Err(e) => {
+                self.track_last_result = Some((e.clone(), true));
+                self.set_status(e);
+            }
+        }
+    }
+
+    /// Confidence graph (0..1) with the 0.5 lost threshold; values
+    /// are per-bucket minima so brief dips stay visible.
+    fn track_confidence_graph(ui: &mut egui::Ui, values: &[f64]) {
+        let width = ui.available_width().max(80.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(18, 18, 18));
+        painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, BORDER));
+        if values.is_empty() {
+            return;
+        }
+        let y_of = |v: f64| rect.bottom() - (v.clamp(0.0, 1.0) as f32) * rect.height();
+        // 0.5 threshold (dashed).
+        let mut x = rect.left();
+        while x < rect.right() {
+            let x2 = (x + 5.0).min(rect.right());
+            painter.line_segment(
+                [egui::pos2(x, y_of(0.5)), egui::pos2(x2, y_of(0.5))],
+                egui::Stroke::new(1.0, TRACK_WARN),
+            );
+            x += 9.0;
+        }
+        let n = values.len();
+        let pos_of = |i: usize, v: f64| {
+            egui::pos2(
+                rect.left() + rect.width() * (i as f32 / (n.max(2) - 1) as f32),
+                y_of(v),
+            )
+        };
+        for i in 1..n {
+            let low = values[i - 1].min(values[i]) < 0.5;
+            painter.line_segment(
+                [pos_of(i - 1, values[i - 1]), pos_of(i, values[i])],
+                egui::Stroke::new(1.5, if low { TRACK_LOW } else { TRACK_PATH }),
+            );
+        }
+        painter.text(
+            rect.left_top() + egui::vec2(3.0, 1.0),
+            egui::Align2::LEFT_TOP,
+            "信頼度",
+            egui::FontId::proportional(9.0),
+            TEXT_DIM,
+        );
+    }
+
+    /// Motion-tracking section of the effect controls: point
+    /// picking + analysis for a selected video clip, the analysed
+    /// track list with confidence summary, and applying a track to
+    /// another clip as keyframes. For non-video clips the analysis
+    /// controls are replaced by a note and all tracks are listed
+    /// (so a telop can be selected while applying to it).
+    fn tracking_section(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        ui.heading("モーショントラッキング");
+        ui.label(
+            egui::RichText::new("被写体を追跡し、別クリップへ適用します")
+                .size(11.0)
+                .color(TEXT_DIM),
+        );
+        let is_video = clip
+            .media_id()
+            .and_then(|id| self.editor.project.media(id))
+            .map(|m| m.kind == MediaKind::Video)
+            .unwrap_or(false);
+        let job_running = self.track_job.is_some();
+
+        if is_video {
+            if let Some(warning) = tracking_crop_flip_warning(clip) {
+                ui.colored_label(TRACK_WARN, warning);
+            }
+            if clip.freeze_at.is_some() {
+                ui.colored_label(
+                    TRACK_WARN,
+                    "フリーズフレームのクリップは追跡できません（映像が静止しています）",
+                );
+            }
+            if clip.has_speed_ramp() {
+                ui.colored_label(
+                    TRACK_WARN,
+                    "速度ランプ（速度キーフレーム）のあるクリップは追跡できません。速度を一定にしてください",
+                );
+            }
+            // Point count + pick toggle.
+            let count_before = self.track_point_count;
+            ui.horizontal(|ui| {
+                ui.label("追跡点:");
+                ui.selectable_value(&mut self.track_point_count, 1, "1点（位置）");
+                ui.selectable_value(&mut self.track_point_count, 2, "2点（+拡大・回転）");
+            });
+            if self.track_point_count != count_before {
+                if let Some(draft) = &mut self.track_draft {
+                    if draft.source_clip_id == clip.id {
+                        draft.points.truncate(self.track_point_count);
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                let picking = self.track_pick_armed;
+                let btn = egui::Button::new(if picking {
+                    "追跡点を設定中…（終了）"
+                } else {
+                    "追跡点を設定"
+                })
+                .fill(if picking {
+                    ACCENT
+                } else {
+                    egui::Color32::from_rgb(51, 51, 51)
+                });
+                if ui.add_enabled(!job_running, btn).clicked() {
+                    self.toggle_tracking_pick(clip);
+                }
+                let has_points = self
+                    .track_draft
+                    .as_ref()
+                    .map(|d| d.source_clip_id == clip.id && !d.points.is_empty())
+                    .unwrap_or(false);
+                if has_points && ui.button("点をクリア").clicked() {
+                    self.track_draft = None;
+                    self.track_pick_armed = false;
+                    self.set_status("追跡点をクリアしました");
+                }
+            });
+            // Draft / start-time status.
+            let draft_here = self
+                .track_draft
+                .as_ref()
+                .filter(|d| d.source_clip_id == clip.id)
+                .cloned();
+            match &draft_here {
+                Some(draft) => {
+                    let coords: Vec<String> = draft
+                        .points
+                        .iter()
+                        .map(|p| format!("({:.0}, {:.0})", p[0], p[1]))
+                        .collect();
+                    ui.label(format!(
+                        "開始 {} / 点 {}/{} {}",
+                        fmt_time(draft.start_time),
+                        draft.points.len(),
+                        self.track_point_count,
+                        coords.join(" ")
+                    ));
+                    let frame = 1.0 / self.editor.project.fps.max(1.0);
+                    if (self.playhead - draft.start_time).abs() > frame
+                        && ui.small_button("開始時刻へ移動").clicked()
+                    {
+                        self.stop_playback();
+                        self.seek_to(draft.start_time);
+                    }
+                }
+                None => {
+                    if self.playhead < clip.timeline_start - ves_core::EPS
+                        || self.playhead >= clip.timeline_end() - ves_core::EPS
+                    {
+                        ui.colored_label(
+                            TRACK_WARN,
+                            format!(
+                                "再生ヘッドをクリップの範囲内（{}〜{}）に置いてから点を設定してください",
+                                fmt_time(clip.timeline_start),
+                                fmt_time(clip.timeline_end())
+                            ),
+                        );
+                        if ui.small_button("クリップ先頭へ移動").clicked() {
+                            self.stop_playback();
+                            self.seek_to(clip.timeline_start);
+                        }
+                    } else {
+                        ui.label(format!(
+                            "開始時刻: 現在の再生位置 {}",
+                            fmt_time(self.playhead)
+                        ));
+                    }
+                }
+            }
+            ui.add(
+                egui::Slider::new(&mut self.track_template_size, 16.0..=400.0)
+                    .text("テンプレートサイズ")
+                    .suffix("px"),
+            )
+            .on_hover_text("追跡する模様の大きさ（被写体の一部が収まる程度）");
+            ui.add(
+                egui::Slider::new(&mut self.track_search_range, 8.0..=400.0)
+                    .text("探索範囲")
+                    .suffix("px"),
+            )
+            .on_hover_text(
+                "1フレームで被写体が動ける量。大きいほど速い動きに追えますが遅くなります",
+            );
+            let draft_complete = draft_here
+                .as_ref()
+                .map(|d| d.points.len() == self.track_point_count)
+                .unwrap_or(false);
+            let can_analyze = draft_complete
+                && !job_running
+                && self.tools.is_some()
+                && clip.freeze_at.is_none()
+                && !clip.has_speed_ramp();
+            ui.horizontal(|ui| {
+                ui.label("方向:");
+                for dir in [TrackDirUi::Forward, TrackDirUi::Backward, TrackDirUi::Both] {
+                    ui.selectable_value(&mut self.track_direction, dir, dir.label());
+                }
+                if ui
+                    .add_enabled(can_analyze, egui::Button::new("解析"))
+                    .clicked()
+                {
+                    self.start_tracking_analysis(clip);
+                }
+            });
+            if self.tools.is_none() {
+                ui.colored_label(TRACK_WARN, "FFmpegが無いため解析できません");
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    "解析は動画クリップを選択したときにできます。解析済みトラックは下から適用できます",
+                )
+                .size(11.0)
+                .color(TEXT_DIM),
+            );
+        }
+
+        // Running analysis: progress + cancel.
+        if let Some(job) = &self.track_job {
+            let (progress, elapsed, cancel) = (
+                job.progress,
+                job.started.elapsed().as_secs_f64(),
+                Arc::clone(&job.cancel),
+            );
+            ui.add(
+                egui::ProgressBar::new(progress as f32)
+                    .desired_width(ui.available_width())
+                    .text(format!("解析中 {:.0}%（{elapsed:.0}秒）", progress * 100.0)),
+            );
+            if ui.button("解析をキャンセル").clicked() {
+                cancel.store(true, Ordering::Relaxed);
+                self.set_status("モーショントラッキング解析をキャンセルしています…");
+            }
+        }
+        if let Some((msg, is_error)) = &self.track_last_result {
+            ui.colored_label(
+                if *is_error {
+                    egui::Color32::from_rgb(220, 80, 80)
+                } else {
+                    TEXT
+                },
+                msg.clone(),
+            );
+        }
+
+        // Analysed track list.
+        ui.separator();
+        ui.label(if is_video {
+            "解析済みトラック"
+        } else {
+            "解析済みトラック（全クリップ）"
+        });
+        struct TrackRow {
+            id: u64,
+            label: String,
+        }
+        let rows: Vec<TrackRow> = self
+            .editor
+            .project
+            .motion_tracks
+            .iter()
+            .filter(|t| !is_video || t.source_clip_id == clip.id)
+            .map(|t| {
+                let (min_conf, _, low_count, _) = track_confidence_summary(t);
+                let (a, b) = t.time_range().unwrap_or((t.start_time, t.start_time));
+                TrackRow {
+                    id: t.id,
+                    label: format!(
+                        "#{} {}点 {}〜{} 最小信頼度{:.2}{}",
+                        t.id,
+                        t.points.len(),
+                        fmt_time(a),
+                        fmt_time(b),
+                        min_conf,
+                        if low_count > 0 {
+                            format!(" 低信頼{low_count}")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            ui.label(
+                egui::RichText::new("まだ解析済みトラックはありません")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            return;
+        }
+        let mut select_id: Option<u64> = None;
+        let mut delete_id: Option<u64> = None;
+        for row in &rows {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.selected_motion_track == Some(row.id), &row.label)
+                    .clicked()
+                {
+                    select_id = Some(row.id);
+                }
+                if ui.small_button("削除").clicked() {
+                    delete_id = Some(row.id);
+                }
+            });
+        }
+        if let Some(id) = select_id {
+            self.selected_motion_track = Some(id);
+            self.track_pending_apply = None;
+            let target_valid = self
+                .track_target_clip
+                .map(|tid| self.editor.project.find_clip(tid).is_some())
+                .unwrap_or(false);
+            if !target_valid {
+                if let Some(track) = self.editor.project.motion_track(id).cloned() {
+                    self.track_target_clip = self.suggest_track_target(&track);
+                }
+            }
+        }
+        if let Some(id) = delete_id {
+            self.commit_snapshot();
+            match self.editor.remove_motion_track(id) {
+                Ok(_) => {
+                    if self.selected_motion_track == Some(id) {
+                        self.selected_motion_track = None;
+                    }
+                    self.track_pending_apply = None;
+                    self.track_apply_preview = None;
+                    self.set_status("モーショントラックを削除しました（1回のUndoで戻せます）");
+                }
+                Err(e) => self.set_status(e.to_string()),
+            }
+            return;
+        }
+
+        // Selected track detail + apply controls.
+        let Some(track_id) = self.selected_motion_track else {
+            ui.label(
+                egui::RichText::new("トラックを選ぶと経路がモニタに表示され、適用できます")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            return;
+        };
+        let Some(track) = self.editor.project.motion_track(track_id) else {
+            self.selected_motion_track = None;
+            return;
+        };
+        let two_point = track.is_two_point();
+        let sample_count = track.samples.len();
+        let (min_conf, mean_conf, low_count, low_ranges) = track_confidence_summary(track);
+        let source_clip_id = track.source_clip_id;
+        // Confidence graph values: per-bucket minima (<=240 pts).
+        let graph_values: Vec<f64> = {
+            let samples = &track.samples;
+            let buckets = samples.len().min(240).max(1);
+            (0..buckets)
+                .map(|b| {
+                    let lo = b * samples.len() / buckets;
+                    let hi = ((b + 1) * samples.len() / buckets).max(lo + 1);
+                    samples[lo..hi.min(samples.len())]
+                        .iter()
+                        .map(|s| s.confidence)
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .collect()
+        };
+        ui.label(format!(
+            "選択中 #{}: {}サンプル / 平均信頼度{:.2} 最小{:.2}",
+            track_id, sample_count, mean_conf, min_conf
+        ));
+        if low_count > 0 {
+            let shown: Vec<String> = low_ranges
+                .iter()
+                .take(3)
+                .map(|(a, b)| format!("{}〜{}", fmt_time(*a), fmt_time(*b)))
+                .collect();
+            ui.colored_label(
+                TRACK_LOW,
+                format!(
+                    "低信頼区間（予測位置）: {}{}",
+                    shown.join("、"),
+                    if low_ranges.len() > 3 {
+                        format!(" 他{}区間", low_ranges.len() - 3)
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
+        }
+        Self::track_confidence_graph(ui, &graph_values);
+        if source_clip_id != clip.id {
+            if let Some((_, source)) = self.editor.project.find_clip(source_clip_id) {
+                if let Some(warning) = tracking_crop_flip_warning(source) {
+                    ui.colored_label(TRACK_WARN, warning);
+                }
+            }
+        }
+
+        // Apply destination: every clip on the timeline.
+        let target_options: Vec<(ClipId, String)> = self
+            .editor
+            .project
+            .tracks
+            .iter()
+            .flat_map(|row| {
+                row.clips
+                    .iter()
+                    .map(|c| (c.id, clip_label(&self.editor.project, row, c)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !target_options
+            .iter()
+            .any(|(id, _)| Some(*id) == self.track_target_clip)
+        {
+            if let Some(track) = self.editor.project.motion_track(track_id).cloned() {
+                self.track_target_clip = self.suggest_track_target(&track);
+            }
+        }
+        let target_label = target_options
+            .iter()
+            .find(|(id, _)| Some(*id) == self.track_target_clip)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| "（なし）".to_string());
+        ui.horizontal(|ui| {
+            ui.label("適用先:");
+            egui::ComboBox::from_id_salt("track_apply_target")
+                .selected_text(target_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (id, label) in &target_options {
+                        if ui
+                            .selectable_label(self.track_target_clip == Some(*id), label)
+                            .clicked()
+                        {
+                            self.track_target_clip = Some(*id);
+                            self.track_pending_apply = None;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("オフセット:");
+            ui.add(
+                egui::DragValue::new(&mut self.track_offset_x)
+                    .speed(1.0)
+                    .range(-4000.0..=4000.0)
+                    .prefix("X ")
+                    .suffix("px"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.track_offset_y)
+                    .speed(1.0)
+                    .range(-4000.0..=4000.0)
+                    .prefix("Y ")
+                    .suffix("px"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                two_point,
+                egui::Checkbox::new(&mut self.track_apply_scale, "スケールも適用"),
+            );
+            ui.add_enabled(
+                two_point,
+                egui::Checkbox::new(&mut self.track_apply_rotation, "回転も適用"),
+            );
+        });
+        if !two_point {
+            ui.label(
+                egui::RichText::new("スケール／回転の適用は2点トラックのみです")
+                    .size(10.0)
+                    .color(TEXT_DIM),
+            );
+        }
+
+        // Dry-run preview (cached): what the apply would write and
+        // replace, shown before anything is committed.
+        let target_id = self.track_target_clip;
+        let mut preview: Option<(TrackingApplyReport, f64)> = None;
+        if let Some(target_id) = target_id {
+            let key = (
+                track_id,
+                target_id,
+                self.track_offset_x.to_bits(),
+                self.track_offset_y.to_bits(),
+                self.track_apply_scale && two_point,
+                self.track_apply_rotation && two_point,
+                self.edit_rev,
+            );
+            let cached = self
+                .track_apply_preview
+                .as_ref()
+                .filter(|c| c.key == key)
+                .map(|c| c.report);
+            let target_start = self
+                .editor
+                .project
+                .find_clip(target_id)
+                .map(|(_, c)| c.timeline_start)
+                .unwrap_or(0.0);
+            let report = match cached {
+                Some(report) => Some(report),
+                None => {
+                    let computed = match (
+                        self.editor.project.motion_track(track_id),
+                        self.editor.project.find_clip(target_id),
+                    ) {
+                        (Some(track), Some((_, target))) => Some(tracking_apply_preview(
+                            target,
+                            track,
+                            [self.track_offset_x, self.track_offset_y],
+                            self.track_apply_scale,
+                            self.track_apply_rotation,
+                        )),
+                        _ => None,
+                    };
+                    if let Some(report) = computed {
+                        self.track_apply_preview = Some(TrackApplyPreviewCache { key, report });
+                    }
+                    computed
+                }
+            };
+            preview = report.map(|r| (r, target_start));
+        }
+        match preview {
+            Some((report, target_start)) if report.samples_in_range > 0 => {
+                let (a, b) = report.replaced_range.unwrap_or((0.0, 0.0));
+                ui.label(format!(
+                    "適用すると位置KF{}組を書き、既存KF{}件（{}〜{}）を置換します",
+                    report.pos_keyframes,
+                    report.keyframes_replaced(),
+                    fmt_time(target_start + a),
+                    fmt_time(target_start + b)
+                ));
+            }
+            Some(_) => {
+                ui.colored_label(
+                    TRACK_LOW,
+                    "適用先クリップとトラックの時間が重なっていません",
+                );
+            }
+            None => {}
+        }
+
+        // Confirmation for a replacing apply, else the apply button.
+        let pending = self.track_pending_apply.filter(|p| {
+            p.track_id == track_id
+                && Some(p.target_clip_id) == target_id
+                && p.offset == [self.track_offset_x, self.track_offset_y]
+                && p.apply_scale == self.track_apply_scale
+                && p.apply_rotation == self.track_apply_rotation
+        });
+        if let Some(pending) = pending {
+            let target_start = target_id
+                .and_then(|id| self.editor.project.find_clip(id))
+                .map(|(_, c)| c.timeline_start)
+                .unwrap_or(0.0);
+            let (a, b) = pending.report.replaced_range.unwrap_or((0.0, 0.0));
+            ui.colored_label(
+                TRACK_WARN,
+                format!(
+                    "既存キーフレーム{}件（{}〜{}）を置換します。よろしいですか？",
+                    pending.report.keyframes_replaced(),
+                    fmt_time(target_start + a),
+                    fmt_time(target_start + b)
+                ),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("置換して適用").clicked() {
+                    self.do_track_apply(track_id);
+                }
+                if ui.button("取消").clicked() {
+                    self.track_pending_apply = None;
+                    self.set_status("適用を取消しました");
+                }
+            });
+        } else {
+            let can_apply = preview
+                .map(|(r, _)| r.samples_in_range > 0)
+                .unwrap_or(false);
+            if ui
+                .add_enabled(can_apply, egui::Button::new("適用（キーフレーム化）"))
+                .clicked()
+            {
+                self.request_track_apply(track_id);
+            }
+        }
+    }
+
     fn effect_controls(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("effect_controls")
             .default_width(300.0)
@@ -7551,6 +9184,8 @@ impl App {
                             }
                             ui.separator();
                             self.kf_strip(ui, &clip);
+                            ui.separator();
+                            self.tracking_section(ui, &clip);
                             ui.separator();
                             self.effects_section(ui, &clip, false);
                             ui.separator();
@@ -8428,6 +10063,7 @@ impl App {
                 if ui.button("作成").clicked() {
                     let (_, w, h) = PRESETS[self.np_preset];
                     self.stop_playback();
+                    self.reset_tracking_state();
                     self.editor =
                         Editor::new(Project::new(self.np_name.clone(), w, h, self.np_fps));
                     self.project_path = None;
@@ -9783,6 +11419,7 @@ impl eframe::App for App {
         self.poll_export_queue(ctx);
         self.poll_proxy(ctx);
         self.poll_subtitle(ctx);
+        self.poll_tracking(ctx);
         self.poll_frame_png();
         // Background loaders (thumbnails / waveforms / strips) deliver
         // results asynchronously; keep repainting while any are in
@@ -9974,4 +11611,189 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tracking_ui_tests {
+    use super::*;
+
+    fn sample(t: f64, x: f64, y: f64, confidence: f64) -> TrackingSample {
+        TrackingSample {
+            t,
+            x,
+            y,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            confidence,
+        }
+    }
+
+    fn track(points: Vec<[f64; 2]>, samples: Vec<TrackingSample>) -> MotionTrack {
+        MotionTrack {
+            id: 99,
+            source_clip_id: ClipId(1),
+            points,
+            template_size: 96.0,
+            search_range: 64.0,
+            start_time: samples.first().map(|s| s.t).unwrap_or(0.0),
+            samples,
+        }
+    }
+
+    #[test]
+    fn monitor_canvas_conversion_round_trips_and_centres() {
+        // Fitted canvas rect offset inside the monitor (letterbox).
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(640.0, 360.0));
+        // Canvas centre maps to the rect centre and back to (0, 0).
+        assert_eq!(
+            monitor_pos_to_canvas(rect.center(), rect, 1920, 1080),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            canvas_to_monitor([0.0, 0.0], rect, 1920, 1080),
+            rect.center()
+        );
+        // Corners: top-left is (-w/2, -h/2), bottom-right (+w/2, +h/2).
+        assert_eq!(
+            monitor_pos_to_canvas(rect.left_top(), rect, 1920, 1080),
+            [-960.0, -540.0]
+        );
+        assert_eq!(
+            monitor_pos_to_canvas(rect.right_bottom(), rect, 1920, 1080),
+            [960.0, 540.0]
+        );
+        for point in [[-300.0, 120.0], [45.5, -67.25], [959.0, 539.0]] {
+            let back =
+                monitor_pos_to_canvas(canvas_to_monitor(point, rect, 1920, 1080), rect, 1920, 1080);
+            assert!(
+                (back[0] - point[0]).abs() < 0.01 && (back[1] - point[1]).abs() < 0.01,
+                "{point:?} -> {back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confidence_summary_merges_low_ranges() {
+        let tr = track(
+            vec![[0.0, 0.0]],
+            vec![
+                sample(0.0, 0.0, 0.0, 1.0),
+                sample(0.1, 1.0, 0.0, 0.4),
+                sample(0.2, 2.0, 0.0, 0.3),
+                sample(0.3, 3.0, 0.0, 0.9),
+                sample(1.0, 4.0, 0.0, 0.2),
+                sample(1.1, 5.0, 0.0, 0.95),
+            ],
+        );
+        let (min, mean, low_count, ranges) = track_confidence_summary(&tr);
+        assert_eq!(min, 0.2);
+        assert!((mean - (1.0 + 0.4 + 0.3 + 0.9 + 0.2 + 0.95) / 6.0).abs() < 1e-12);
+        assert_eq!(low_count, 3);
+        assert_eq!(ranges, vec![(0.1, 0.2), (1.0, 1.0)]);
+        let empty = track(vec![[0.0, 0.0]], Vec::new());
+        assert_eq!(track_confidence_summary(&empty), (0.0, 0.0, 0, Vec::new()));
+    }
+
+    #[test]
+    fn crop_flip_warning_covers_both() {
+        let mut clip = Clip::new_media(ClipId(1), MediaId(1), 0.0, 0.0, 4.0);
+        assert!(tracking_crop_flip_warning(&clip).is_none());
+        clip.effects.crop.left = 10.0;
+        assert!(tracking_crop_flip_warning(&clip)
+            .unwrap()
+            .contains("クロップ"));
+        clip.effects.flip_h = true;
+        let both = tracking_crop_flip_warning(&clip).unwrap();
+        assert!(both.contains("クロップ") && both.contains("反転"));
+    }
+
+    /// The UI apply flow end to end at the editor level: preview
+    /// reports the replacement, the apply writes keyframes as one
+    /// undo step, and one undo restores the hand keyframes.
+    #[test]
+    fn apply_flow_preview_then_one_undo() {
+        let mut project = Project::new("適用テスト", 1280, 720, 30.0);
+        let source_id = ClipId(project.alloc_id());
+        project.tracks[0]
+            .clips
+            .push(Clip::new_media(source_id, MediaId(1), 0.0, 0.0, 4.0));
+        let target_id = ClipId(project.alloc_id());
+        let mut target = Clip::new_media(target_id, MediaId(2), 0.0, 0.0, 4.0);
+        target
+            .keyframes
+            .set(KeyframeProp::PosX, 1.0, 999.0, Interp::Linear);
+        project.tracks[1].clips.push(target);
+        let mut editor = Editor::new(project);
+
+        let samples: Vec<TrackingSample> = (0..=10)
+            .map(|i| sample(i as f64 * 0.2, i as f64 * 10.0, -i as f64 * 5.0, 0.9))
+            .collect();
+        let mut tr = track(vec![[0.0, 0.0]], samples);
+        tr.source_clip_id = source_id;
+
+        // Preview: one hand keyframe inside the span is replaced.
+        let (_, target_ref) = editor.project.find_clip(target_id).unwrap();
+        let preview = tracking_apply_preview(target_ref, &tr, [0.0, -80.0], true, true);
+        assert_eq!(preview.samples_in_range, 11);
+        assert_eq!(preview.keyframes_replaced(), 1);
+        // One-point track: scale/rotation requests are ignored.
+        assert_eq!(preview.scale_keyframes, 0);
+        assert_eq!(preview.rotation_keyframes, 0);
+
+        let report =
+            apply_tracking_to_editor(&mut editor, target_id, &tr, [0.0, -80.0], true, true)
+                .unwrap();
+        assert_eq!(report.keyframes_replaced(), 1);
+        let (_, applied) = editor.project.find_clip(target_id).unwrap();
+        assert!(!applied.keyframes.pos_x.is_empty());
+        assert_eq!(applied.keyframes.pos_y[0].v, -80.0);
+        assert!(applied
+            .keyframes
+            .pos_x
+            .iter()
+            .all(|k| (k.v - 999.0).abs() > 1e-9));
+
+        // Exactly one undo restores the hand keyframe.
+        assert!(editor.undo().unwrap());
+        let (_, restored) = editor.project.find_clip(target_id).unwrap();
+        assert_eq!(restored.keyframes.pos_x.len(), 1);
+        assert_eq!(restored.keyframes.pos_x[0].v, 999.0);
+        assert!(restored.keyframes.pos_y.is_empty());
+        assert!(!editor.can_undo());
+
+        // No time overlap is an error, not a silent no-op.
+        let mut far = tr.clone();
+        for s in &mut far.samples {
+            s.t += 100.0;
+        }
+        assert!(
+            apply_tracking_to_editor(&mut editor, target_id, &far, [0.0, 0.0], false, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn save_analyzed_track_is_one_undo_step() {
+        let mut project = Project::new("保存テスト", 1280, 720, 30.0);
+        let source_id = ClipId(project.alloc_id());
+        project.tracks[0]
+            .clips
+            .push(Clip::new_media(source_id, MediaId(1), 0.0, 0.0, 4.0));
+        let mut editor = Editor::new(project);
+        let id = save_analyzed_track(
+            &mut editor,
+            source_id,
+            vec![[10.0, 20.0]],
+            96.0,
+            64.0,
+            0.5,
+            vec![sample(0.5, 10.0, 20.0, 1.0)],
+        )
+        .unwrap();
+        assert_eq!(editor.project.motion_tracks.len(), 1);
+        assert_eq!(editor.project.motion_tracks[0].id, id);
+        assert!(editor.undo().unwrap());
+        assert!(editor.project.motion_tracks.is_empty());
+        assert!(!editor.can_undo());
+    }
 }

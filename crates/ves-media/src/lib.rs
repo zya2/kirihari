@@ -17,6 +17,7 @@ pub mod queue;
 pub mod text;
 pub mod textrender;
 pub mod tools;
+pub mod tracking;
 pub mod whisper;
 
 pub use export::{
@@ -47,6 +48,10 @@ pub use tools::{
     find_tools, helper_command, no_window, open_folder_command, parse_probe_json, probe_media,
     FfmpegTools, MediaInfo,
 };
+pub use tracking::{
+    analysis_size, analyze_tracking, canvas_point_to_source, fit_scale, source_point_to_canvas,
+    TrackDirection, TrackRequest, DEFAULT_ANALYSIS_LONG_EDGE, LOST_SCORE_THRESHOLD,
+};
 pub use whisper::{
     default_app_data_dir, migrate_legacy_app_data, download_file, ensure_whisper_cli, ensure_whisper_model,
     export_timeline_wav16k, extract_whisper_zip, parse_whisper_json, parse_whisper_progress_line,
@@ -75,6 +80,10 @@ pub enum MediaError {
     DownloadFailed(String),
     /// whisper-cli execution or output parsing failed.
     WhisperFailed(String),
+    /// Motion-tracking analysis failed or was refused (freeze
+    /// frame, speed ramp, flat template, decode failure, …). The
+    /// message is user-facing Japanese.
+    TrackingFailed(String),
 }
 
 impl std::fmt::Display for MediaError {
@@ -106,6 +115,9 @@ impl std::fmt::Display for MediaError {
             }
             MediaError::WhisperFailed(msg) => {
                 write!(f, "自動字幕に失敗しました:\n{msg}")
+            }
+            MediaError::TrackingFailed(msg) => {
+                write!(f, "モーショントラッキングに失敗しました: {msg}")
             }
         }
     }
