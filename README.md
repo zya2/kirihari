@@ -1,5 +1,7 @@
 # Kirihari（きりはり）
 
+<p align="center"><img src="assets/logo.png" width="128" alt="Kirihari logo"></p>
+
 旧称 video-edit-studio（v0.7.0で改名）。
 
 Premiere Pro の8割（YouTube投稿レベル）を目指す、無料の自作動画編集ソフト。

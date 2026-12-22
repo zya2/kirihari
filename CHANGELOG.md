@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.2 - 2026-12-22
+
+- ロゴ「二枚継ぎ」を決定・組み込み
+  - exeアイコン（.ico、16〜256px）とウィンドウアイコン
+  - assets/logo.svg / logo.png / social-preview.png、README掲載
+
 ## v0.8.1 - 2026-12-22
 
 - 外部依存の更新方式を Kasane と同じ「固定＋パッチ当て」に統一

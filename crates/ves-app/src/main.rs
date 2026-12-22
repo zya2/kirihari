@@ -11595,11 +11595,51 @@ fn build_audio_stream(
     Some(stream)
 }
 
+/// Kirihari logo (二枚継ぎ: two spliced sheets), drawn programmatically
+/// so the window icon needs no image asset. Matches assets/logo.svg.
+fn kirihari_icon() -> egui::IconData {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let scale = SIZE as f32 / 100.0;
+    let mut put = |x: usize, y: usize, c: [u8; 4]| {
+        let i = (y * SIZE + x) * 4;
+        rgba[i..i + 4].copy_from_slice(&c);
+    };
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let (fx, fy) = (x as f32 / scale, y as f32 / scale);
+            // Rounded-square white background (radius 22).
+            let (cx, cy) = (fx.clamp(22.0, 78.0), fy.clamp(22.0, 78.0));
+            if (fx - cx).powi(2) + (fy - cy).powi(2) > 22.0f32.powi(2) {
+                continue;
+            }
+            let mut color = [255, 255, 255, 255];
+            if (18.0..56.0).contains(&fx) && (24.0..76.0).contains(&fy) {
+                color = [23, 23, 31, 255];
+            }
+            if (60.0..86.0).contains(&fx) && (28.0..80.0).contains(&fy) {
+                color = [228, 87, 46, 255];
+            }
+            // Dashed splice seam at x = 56.
+            if (54.0..58.0).contains(&fx) && (20.0..80.0).contains(&fy) && (fy % 10.0) < 5.0 {
+                color = [255, 255, 255, 255];
+            }
+            put(x, y, color);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Kirihari v{}", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1600.0, 900.0]),
+            .with_inner_size([1600.0, 900.0])
+            .with_icon(kirihari_icon()),
         ..Default::default()
     };
     eframe::run_native(
